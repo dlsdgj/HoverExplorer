@@ -39,6 +39,8 @@ namespace HoverExplorer
         public const uint MEM_RELEASE = 0x8000;
         public const uint SMTO_ABORTIFHUNG = 0x0002;
 
+        public const uint FO_MOVE = 0x0001;
+        public const uint FO_COPY = 0x0002;
         public const uint FO_DELETE = 3;
         public const ushort FOF_ALLOWUNDO = 0x0040;
         public const ushort FOF_NOCONFIRMATION = 0x0010;
@@ -165,6 +167,12 @@ namespace HoverExplorer
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [DllImport("user32.dll")]
+        public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+        public const uint RDW_INVALIDATE = 0x0001;
+        public const uint RDW_ERASE = 0x0004;
+        public const uint RDW_ALLCHILDREN = 0x0080;
+        public const uint RDW_UPDATENOW = 0x0100;
 
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out POINT lpPoint);
@@ -188,6 +196,8 @@ namespace HoverExplorer
         public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public static readonly IntPtr HWND_TOP = new IntPtr(0);
+        public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
         public const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOACTIVATE = 0x10;
 
         [DllImport("user32.dll")]
@@ -267,6 +277,9 @@ namespace HoverExplorer
 
         [DllImport("user32.dll")]
         public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, System.Text.StringBuilder lpExeName, ref uint dwSize);
@@ -391,6 +404,7 @@ namespace HoverExplorer
         public const int WH_MOUSE_LL = 14;
         public const int WH_KEYBOARD_LL = 13;
         public const int WM_MOUSEWHEEL = 0x020A;
+        public const int WM_LBUTTONDOWN = 0x0201;
 
         public const int WM_KEYDOWN = 0x0100;
         public const int WM_SYSKEYDOWN = 0x0104;
@@ -487,6 +501,8 @@ namespace HoverExplorer
 
         [DllImport("user32.dll")]
         public static extern bool UpdateLayeredWindow(IntPtr hWnd, IntPtr hdcDst, ref POINT pptDst, ref Size psize, IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+        [DllImport("user32.dll")]
+        public static extern bool SetLayeredWindowAttributes(IntPtr hWnd, uint crKey, byte bAlpha, uint dwFlags);
         [DllImport("gdi32.dll")]
         public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
         [DllImport("gdi32.dll")]
@@ -610,6 +626,61 @@ namespace HoverExplorer
         public static bool IsDpiChanged(ref System.Windows.Forms.Message m)
         {
             return m.Msg == (int)WM_DPICHANGED;
+        }
+    }
+
+    // 统一文字绘制：分层/双缓冲窗口上 ClearType 会退化出彩色边缘和锯齿，
+    // 统一用 GDI+ DrawString + AntiAliasGridFit 灰度抗锯齿；TextRenderer(GDI) 不读 TextRenderingHint，
+    // 凡是设了提示却仍用 TextRenderer 的地方都是无效设置，必须换成本类的方法。
+    internal static class TextPaint
+    {
+        // 普通窗口：ClearType 子像素抗锯齿最清晰（面板/预览/设置窗都走这里）
+        internal static void Begin(System.Drawing.Graphics g)
+        {
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        }
+
+        // 文字 + 形状都走高质量抗锯齿（用于纯自绘面板）
+        internal static void Prepare(System.Drawing.Graphics g)
+        {
+            Begin(g);
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+        }
+
+        private static System.Drawing.StringFormat Format(System.Drawing.StringAlignment h,
+            System.Drawing.StringAlignment v, bool ellipsis)
+        {
+            var sf = new System.Drawing.StringFormat(System.Drawing.StringFormat.GenericTypographic);
+            sf.Alignment = h;
+            sf.LineAlignment = v;
+            if (ellipsis) sf.Trimming = System.Drawing.StringTrimming.EllipsisCharacter;
+            sf.FormatFlags |= System.Drawing.StringFormatFlags.NoWrap;
+            return sf;
+        }
+
+        // 左对齐 + 垂直居中 + 省略号（替代 TextFormatFlags.Left|VerticalCenter|EndEllipsis）
+        internal static void DrawLeft(System.Drawing.Graphics g, string text, System.Drawing.Font font,
+            System.Drawing.Brush brush, System.Drawing.RectangleF box)
+        {
+            Begin(g);
+            using (var sf = Format(System.Drawing.StringAlignment.Near, System.Drawing.StringAlignment.Center, true))
+                g.DrawString(text, font, brush, box, sf);
+        }
+
+        // 水平 + 垂直居中（替代 TextFormatFlags.HorizontalCenter|VerticalCenter）
+        internal static void DrawCentered(System.Drawing.Graphics g, string text, System.Drawing.Font font,
+            System.Drawing.Brush brush, System.Drawing.RectangleF box)
+        {
+            Begin(g);
+            using (var sf = Format(System.Drawing.StringAlignment.Center, System.Drawing.StringAlignment.Center, false))
+                g.DrawString(text, font, brush, box, sf);
+        }
+
+        internal static void DrawEllipsis(System.Drawing.Graphics g, string text, System.Drawing.Font font,
+            System.Drawing.Brush brush, System.Drawing.RectangleF box)
+        {
+            DrawLeft(g, text, font, brush, box);
         }
     }
 }

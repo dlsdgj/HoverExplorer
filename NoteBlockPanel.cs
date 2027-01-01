@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -339,14 +339,14 @@ namespace HoverExplorer
             int tw = _card.Width - tx - Dpi.S(40);
             if (tw < Dpi.S(40)) return;
             using (var titleFont = new Font(_textFont.FontFamily, 10f, FontStyle.Bold))
-                TextRenderer.DrawText(g, _data.Title, titleFont, new Rectangle(tx, by, tw, Dpi.S(19)),
-                    Config.ListFg, TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            using (var br = new SolidBrush(Config.ListFg))
+                TextPaint.DrawLeft(g, _data.Title, titleFont, br, new RectangleF(tx, by, tw, Dpi.S(19)));
             if (_cardHover)
                 using (var pen = new Pen(Config.ListAc, 1f) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dot })
                     g.DrawLine(pen, tx, by + Dpi.S(19), tx + tw, by + Dpi.S(19));
             using (var urlFont = new Font(_textFont.FontFamily, 8f))
-                TextRenderer.DrawText(g, DisplayUrl(_data.Url), urlFont, new Rectangle(tx, by + Dpi.S(18), tw, Dpi.S(16)),
-                    Config.ListMu, TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            using (var br = new SolidBrush(Config.ListMu))
+                TextPaint.DrawLeft(g, DisplayUrl(_data.Url), urlFont, br, new RectangleF(tx, by + Dpi.S(18), tw, Dpi.S(16)));
 
             using (var arrowFont = new Font(_textFont.FontFamily, 14f))
             using (var br = new SolidBrush(_cardHover ? Config.ListAc : Config.ListMu))

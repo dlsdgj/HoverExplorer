@@ -11,9 +11,163 @@ using System.Windows.Forms;
 
 namespace HoverExplorer
 {
+    // 快捷操作绑定：中键点击=单击动作；左键长按=长按动作。
+    // 左键按住达到 Config.MidHoldDelayMs 且未明显移动时立即执行长按动作，
+    // 随后用消息过滤器吞掉这次手势的 WM_LBUTTONUP/WM_LBUTTONDBLCLK，避免再触发普通点击/双击。
+    internal sealed class MiddleHoldBinding
+    {
+        private const int VK_LBUTTON = 0x01;
+        private const int WM_LBUTTONUP = 0x0202;
+        private const int WM_LBUTTONDBLCLK = 0x0203;
+
+        private static bool _suppressLeftUp;
+        private static int _suppressUntil;
+        // 列表行长按进入多选模式时置位：抑制同一次左键按住上"配置的长按动作"重复触发，
+        // 下一次左键按下时自动复位
+        internal static bool HoldSuppressed;
+
+        private sealed class LeftUpFilter : IMessageFilter
+        {
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (!_suppressLeftUp) return false;
+                if (Environment.TickCount > _suppressUntil) { _suppressLeftUp = false; return false; }
+                if (m.Msg == WM_LBUTTONUP || m.Msg == WM_LBUTTONDBLCLK)
+                {
+                    _suppressLeftUp = false;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        static MiddleHoldBinding()
+        {
+            Application.AddMessageFilter(new LeftUpFilter());
+        }
+
+        // 触发区由轮询检测（没有 Control 事件可挂）：长按命中后同样吞掉随后的左键抬起
+        internal static void SuppressNextLeftUp()
+        {
+            _suppressLeftUp = true;
+            _suppressUntil = Environment.TickCount + 1000;
+        }
+
+        private readonly Control _target;
+        private readonly Func<int> _clickCfg;
+        private readonly Func<int> _holdCfg;
+        private readonly Func<string> _path;
+        private readonly Func<Action> _rename;
+        private readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
+        private bool _clickArmed, _holdArmed, _holdFired;
+        private Point _holdStart;
+
+        internal MiddleHoldBinding(Control target, Func<int> clickCfg, Func<int> holdCfg,
+            Func<string> path, Func<Action> rename)
+        {
+            _target = target;
+            _clickCfg = clickCfg;
+            _holdCfg = holdCfg;
+            _path = path;
+            _rename = rename;
+            _timer.Tick += TimerTick;
+            target.MouseDown += OnDown;
+            target.MouseUp += OnUp;
+            target.MouseMove += OnMove;
+            target.MouseLeave += OnCancel;
+        }
+
+        internal static void Attach(Control target, Func<int> clickCfg, Func<int> holdCfg, string path, Action rename)
+        {
+            new MiddleHoldBinding(target, clickCfg, holdCfg, () => path, () => rename);
+        }
+
+        internal static void Attach(Control target, Func<int> clickCfg, Func<int> holdCfg, Func<string> path, Func<Action> rename)
+        {
+            new MiddleHoldBinding(target, clickCfg, holdCfg, path, rename);
+        }
+
+        private void OnDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Middle)
+            {
+                _clickArmed = true;
+                return;
+            }
+            if (e.Button != MouseButtons.Left) return;
+            // 上次长按后若在别处松开、过滤器没见到 WM_LBUTTONUP，新一次按下时清掉残留抑制
+            _suppressLeftUp = false;
+            HoldSuppressed = false;
+            int act = _holdCfg == null ? 0 : _holdCfg();
+            if (act <= 0) return;   // 未配长按：左键行为完全不变
+            _holdArmed = true;
+            _holdFired = false;
+            _holdStart = Cursor.Position;
+            _timer.Interval = Math.Max(100, Config.MidHoldDelayMs);
+            _timer.Start();
+        }
+
+        private void OnMove(object sender, MouseEventArgs e)
+        {
+            if (!_holdArmed || _holdFired) return;
+            // 移动超过 4px 视为拖拽/普通点击，取消长按
+            if (Math.Abs(Cursor.Position.X - _holdStart.X) > 4 ||
+                Math.Abs(Cursor.Position.Y - _holdStart.Y) > 4)
+                CancelHold();
+        }
+
+        private void TimerTick(object sender, EventArgs e)
+        {
+            if (!_holdArmed || _holdFired || HoldSuppressed) { CancelHold(); return; }
+            if ((NativeMethods.GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+            {
+                CancelHold();
+                return;
+            }
+            int act = _holdCfg == null ? 0 : _holdCfg();
+            if (act <= 0) { CancelHold(); return; }
+            _timer.Stop();
+            _holdArmed = false;
+            _holdFired = true;
+            SuppressNextLeftUp();
+            Run(act);
+        }
+
+        private void OnUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Middle)
+            {
+                if (!_clickArmed) return;
+                _clickArmed = false;
+                int act = _clickCfg == null ? 0 : _clickCfg();
+                if (act > 0) Run(act);
+                return;
+            }
+            if (e.Button == MouseButtons.Left) CancelHold();
+        }
+
+        private void CancelHold()
+        {
+            _timer.Stop();
+            _holdArmed = false;
+            _holdFired = false;
+        }
+
+        private void OnCancel(object sender, EventArgs e)
+        {
+            if (_holdArmed) CancelHold();
+        }
+
+        private void Run(int act)
+        {
+            try { Program.RunMiddleAction(act, _path == null ? null : _path(), _rename == null ? null : _rename()); }
+            catch { }
+        }
+    }
+
     internal static class Program
     {
-        public const string Version = "1.2.0";
+        public const string Version = "1.2.1";
 
         private static string _desktopPath;
         private static string _publicDesktopPath;
@@ -94,10 +248,33 @@ namespace HoverExplorer
                 if (p.ShowingPath(dir1) || (dir2 != null && p.ShowingPath(dir2))) p.RefreshPanel();
             }
         }
-        // 列表配色/布局等即时应用：刷新所有存活面板
+        // 列表配色/布局等即时应用：刷新所有存活面板（含收藏面板局部换色，不重建行）
         public static void RefreshAllPanels()
         {
             foreach (var p in _panels) if (!p.IsDisposed) p.RefreshPanel();
+            if (_entryListForm != null && !_entryListForm.IsDisposed)
+                _entryListForm.ApplyPaletteLocal();
+        }
+        // 是否存在除 opener 之外仍可见的列表面板（打开子列表时上级列表仍开着）
+        internal static bool HasOtherVisiblePanel(PopupForm opener)
+        {
+            for (int i = 0; i < _panels.Count; i++)
+            {
+                var p = _panels[i];
+                if (p != null && p != opener && !p.IsDisposed && p.Visible) return true;
+            }
+            return false;
+        }
+        // 背景图片切换：只重绘存活面板的背景（不重建行/滚动位置），同步生效无闪烁
+        public static void RefreshBgPanels()
+        {
+            foreach (var p in _panels)
+            {
+                if (p == null || p.IsDisposed || !p.IsHandleCreated || !p.Visible) continue;
+                NativeMethods.RedrawWindow(p.Handle, IntPtr.Zero, IntPtr.Zero,
+                    NativeMethods.RDW_INVALIDATE | NativeMethods.RDW_ERASE |
+                    NativeMethods.RDW_ALLCHILDREN | NativeMethods.RDW_UPDATENOW);
+            }
         }
         // 目录改名后同步已打开面板/悬停预览里的路径，避免它们仍指向改名前的旧路径
         public static void RebasePaths(string oldPrefix, string newPrefix)
@@ -114,6 +291,10 @@ namespace HoverExplorer
         private static string _hoverFolder;
         internal static string _extHoverFile;   // 改名后同步（RenamePath 里按旧路径更新，避免悬停状态错位）
         private static string _lastHoverPath;
+        // 中键快捷动作：缓存当前悬停目标与触发区矩形（与托盘中键轮询共用同一定时器）
+        private static string _lastTrigPath;
+        private static Rectangle _lastTrigRect;
+        private static bool _lastTrigIcon;
         // .lnk → 目标目录缓存（null 表示目标不是可用目录）：轮询很密，避免每个 tick 都去
         // 触碰目标目录；指向网络路径时 Directory.Exists 可能阻塞 UI
         private static readonly Dictionary<string, string> _lnkDirCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -325,7 +506,7 @@ namespace HoverExplorer
             _hotkey = new HotkeyWindow();
             _hotkey.HotkeyPressed += () => ToggleHoverEnabled();
             _hotkey.CardHotkeyPressed += () => AddCardFromClipboard();
-            _hotkey.EntryHotkeyPressed += () => ShowEntryList(Cursor.Position.X, Cursor.Position.Y, true);
+            _hotkey.EntryHotkeyPressed += () => ShowEntryList(Cursor.Position.X, Cursor.Position.Y, true, EntryListMode.FavoritesOnly);
 
             PopupForm.OnSortChange = () =>
             {
@@ -355,7 +536,6 @@ namespace HoverExplorer
                 if (_hotkey != null) _hotkey.Unregister();
                 if (_reader != null) _reader.Dispose();
                 if (_entryIndicator != null) { try { _entryIndicator.Dispose(); } catch { } _entryIndicator = null; }
-                if (_desktopHistoryIcon != null) { try { _desktopHistoryIcon.Dispose(); } catch { } _desktopHistoryIcon = null; }
                 if (_singleInstance != null) { try { _singleInstance.ReleaseMutex(); _singleInstance.Close(); } catch { } }
             };
 
@@ -364,11 +544,42 @@ namespace HoverExplorer
             Application.AddMessageFilter(new CardWheelFilter());
             // 悬停面板顶部操作栏上的滚轮：在已保存的列表配色方案间切换（同样是非激活窗口，走全局过滤）
             Application.AddMessageFilter(new ListWheelFilter());
+            // 收藏面板图标上 Ctrl+滚轮：调整该分组的独立图标大小
+            Application.AddMessageFilter(new FavIconWheelFilter());
 
             // 已设置的触发区域：启动即显示桌面色块指示
             UpdateEntryIndicator();
             UpdatePauseIndicator();
-            UpdateDesktopHistoryIcon();
+
+            UiSyncContext = SynchronizationContext.Current;
+
+            // WPF/媒体管线预热：首次悬停视频/音频时 ElementHost+MediaElement（D3D 渲染线程、
+            // WPF MIL 管线）初始化实测冻结 UI 线程 ~1.4s，期间全系统鼠标输入与钩子/UIA 全部
+            // 停摆，用户感知为"预览窗口出现后鼠标轨迹卡顿"。启动 2.5s 后在屏外建一次最小宿主
+            // 渲染一帧即弃，把这笔一次性开销移出悬停路径。
+            var wpfWarm = new System.Windows.Forms.Timer { Interval = 2500 };
+            wpfWarm.Tick += delegate
+            {
+                wpfWarm.Stop(); wpfWarm.Dispose();
+                try
+                {
+                    var f = new Form
+                    {
+                        FormBorderStyle = FormBorderStyle.None,
+                        ShowInTaskbar = false,
+                        StartPosition = FormStartPosition.Manual,
+                        Location = new Point(-2000, -2000),
+                        Size = new Size(8, 8),
+                    };
+                    var host = new System.Windows.Forms.Integration.ElementHost { Dock = DockStyle.Fill };
+                    host.Child = new System.Windows.Controls.MediaElement();
+                    f.Controls.Add(host);
+                    f.Show();
+                    f.BeginInvoke((MethodInvoker)delegate { try { f.Close(); } catch { } });
+                }
+                catch (Exception ex) { DebugLog("[boot] wpf-warmup fail " + ex.Message); }
+            };
+            wpfWarm.Start();
 
             Application.Run();
         }
@@ -425,15 +636,45 @@ namespace HoverExplorer
                 int y = (short)((lp >> 16) & 0xFFFF);
                 int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
                 int dir = delta < 0 ? 1 : -1;   // 向下滚 = 下一套，向上 = 上一套
+                // 先排除行区（含子面板覆盖在父面板行区上的情况）：
+                // 行区/行分界线上滚动只能滚动列表，不能误判成顶部操作栏换色
+                for (int i = _panels.Count - 1; i >= 0; i--)
+                {
+                    var p = _panels[i];
+                    if (p == null || p.IsDisposed) continue;
+                    if (p.ListRectContains(x, y)) return false;
+                }
                 for (int i = _panels.Count - 1; i >= 0; i--)
                 {
                     var p = _panels[i];
                     if (p == null || p.IsDisposed) continue;
                     if (!p.InHeader(x, y)) continue;
+                    // Ctrl+滚轮在列表标题栏切换文件夹背景图片；普通滚轮仍切换配色方案
+                    bool ctrl = (NativeMethods.GetAsyncKeyState(0x11) & 0x8000) != 0;   // VK_CONTROL
+                    if (ctrl && ListBgPainter.Cycle(dir)) return true;
                     p.CycleListPalette(dir);
                     return true;   // 吃掉消息：操作栏上滚动不再穿透到下层窗口
                 }
                 return false;
+            }
+        }
+
+        // 收藏面板图标上 Ctrl+滚轮：调整光标所在分组的独立小图标尺寸（非激活窗口，走全局过滤）
+        private class FavIconWheelFilter : IMessageFilter
+        {
+            private const int WM_MOUSEWHEEL = 0x20A;
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (m.Msg != WM_MOUSEWHEEL) return false;
+                if ((NativeMethods.GetAsyncKeyState(0x11) & 0x8000) == 0) return false;   // VK_CONTROL
+                var f = _entryListForm;
+                if (f == null || f.IsDisposed || !f.Visible) return false;
+                long lp = m.LParam.ToInt64();
+                int x = (short)(lp & 0xFFFF);
+                int y = (short)((lp >> 16) & 0xFFFF);
+                int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                int dir = delta > 0 ? 1 : -1;
+                return f.AdjustIconSizeAt(new System.Drawing.Point(x, y), dir);
             }
         }
 
@@ -448,7 +689,56 @@ namespace HoverExplorer
         private static NativeMethods.HookProc _mouseHookProc;
         private static IntPtr _kbHook;
         private static NativeMethods.HookProc _kbHookProc;
+        // "离开不关闭"下点击面板外要可靠关闭：80ms Tick 轮询 Control.MouseButtons 会漏掉
+        // 快速点击（按下→松开不足一个 Tick）及 UI 线程被 UIA/建行阻塞期间的全部点击，
+        // 表现为"外部点击完全没反应，只能手动固定一次再取消固定才关"。
+        // WH_MOUSE_LL 锁存 WM_LBUTTONDOWN，Tick 开头消费，快速点击/阻塞都不再漏。
+        // 关键：钩子必须挂在独立消息线程上——LL 钩子回调在安装线程的消息循环里派发，
+        // 若挂在 UI 线程，UI 线程每次卡顿（UIA 检测/预览重建）都会拖慢全系统的鼠标输入，
+        // 表现为"预览开着时鼠标轨迹卡顿"。独立线程回调只做几条赋值，UI 卡顿不再影响输入。
+        private static IntPtr _clickHook;
+        private static NativeMethods.HookProc _clickHookProc;
+        private static Thread _clickHookThread;
+        private static readonly ManualResetEvent _clickHookReady = new ManualResetEvent(false);
+        private static volatile bool _clickHookActive;
+        private static volatile bool _outsideClickPending;
+        private static volatile int _outsideClickX, _outsideClickY;
 
+        // 在专用线程上安装点击锁存钩子（进程生命周期内常驻；不活跃时回调仅做一次
+        // volatile 读即放行，代价可忽略）。线程常驻是为了避免反复装/卸钩子的消息泵时序问题。
+        private static void EnsureClickHook()
+        {
+            if (_clickHook != IntPtr.Zero) return;
+            if (_clickHookThread == null)
+            {
+                _clickHookReady.Reset();
+                _clickHookThread = new Thread(delegate()
+                {
+                    _clickHookProc = ClickHookProc;
+                    _clickHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, _clickHookProc,
+                        NativeMethods.GetModuleHandle(null), 0);
+                    _clickHookReady.Set();
+                    DebugLog("[hook] click hook " + (_clickHook != IntPtr.Zero ? "installed (hook thread)" : "install fail"));
+                    System.Windows.Forms.Application.Run();   // LL 钩子需要本线程泵消息
+                });
+                _clickHookThread.IsBackground = true;
+                _clickHookThread.Name = "he-click-hook";
+                _clickHookThread.Start();
+                _clickHookReady.WaitOne(2000);
+            }
+        }
+
+        private static IntPtr ClickHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && _clickHookActive && wParam.ToInt32() == NativeMethods.WM_LBUTTONDOWN)
+            {
+                var hs = (NativeMethods.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.MSLLHOOKSTRUCT));
+                _outsideClickX = hs.pt.X;
+                _outsideClickY = hs.pt.Y;
+                _outsideClickPending = true;   // volatile 写最后发生，UI 线程读到 true 时坐标已就绪
+            }
+            return NativeMethods.CallNextHookEx(_clickHook, nCode, wParam, lParam);
+        }
 
         private static void SyncMouseHook(bool want)
         {
@@ -467,6 +757,7 @@ namespace HoverExplorer
             }
         }
 
+        // 拖拽会话滚轮路由（UI 线程钩子）：只处理滚轮，点击由专用线程钩子负责
         private static IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0 && wParam.ToInt32() == NativeMethods.WM_MOUSEWHEEL)
@@ -476,6 +767,32 @@ namespace HoverExplorer
                 if (RouteDragWheel(hs.pt.X, hs.pt.Y, delta)) return (IntPtr)1;   // 已滚列表：吃掉，不穿透到下层窗口
             }
             return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        // 消费点击钩子锁存的左键按下：KeepOnLeave 下点击面板/卡片/预览之外即收起未固定面板。
+        // 放在 Tick 最前（任何 UIA 检测/提前 return 之前），确保外部点击不会因检测抖动或阻塞失效。
+        private static void ConsumeOutsideClick()
+        {
+            if (!_outsideClickPending) return;
+            _outsideClickPending = false;
+            if (!Config.KeepOnLeave) return;
+            int mx = _outsideClickX, my = _outsideClickY;
+            if (ShellMenuOpen || IsSystemMenuOpen()) return;
+            if (_panels.Any(p => !p.IsDisposed && (p.MenuOpen || p.ModalOpen || p.IsDragging))) return;
+            bool inPanelBody = _panels.Any(p => !p.IsDisposed && p.ContainsPoint(mx, my));
+            bool inPv = _panels.Any(p => !p.IsDisposed && p.PreviewContainsPoint(mx, my))
+                     || PopupForm.FilePreviewContainsPoint(mx, my);
+            bool inCard = _pinCards.Any(c => !c.IsDisposed && c.IsHandleCreated && c.RectangleToScreen(c.ClientRectangle).Contains(mx, my));
+            bool inEntryList = _entryListForm != null && !_entryListForm.IsDisposed && _entryListForm.Visible
+                && mx >= _entryListForm.Left && mx < _entryListForm.Right && my >= _entryListForm.Top && my < _entryListForm.Bottom;
+            if (inPanelBody || inPv || inCard || inEntryList) return;
+            if (!_panels.Any(p => !p.IsDisposed && !p.Pinned)) return;
+            DebugLog("[keep] outside-click close @" + mx + "," + my + " panels=" + _panels.Count);
+            _extHoverFile = null;
+            _extCandidate = null;
+            _hoverFolder = null;
+            _dirCandidate = null;
+            CloseAll();
         }
 
         // 滚轮路由到指针下的最顶层面板列表行区；收藏·历史列表（自适应高度无滚动）与预览窗不参与
@@ -564,8 +881,36 @@ namespace HoverExplorer
                     }
                     return (IntPtr)1;
                 }
+                // 视频预览固定键：P/J/L/N/[/]/X，仅在视频预览打开且前台非输入态时分发
+                if (!hasMod && !IsKeyboardInputFocus() && !IsEditingInForeground() && ForegroundIsShell())
+                {
+                    int videoAct = 0;
+                    if (vk == 0x50) videoAct = Config.VideoKeyPAction;        // P
+                    else if (vk == 0x4A) videoAct = Config.VideoKeyJAction;   // J
+                    else if (vk == 0x4C) videoAct = Config.VideoKeyLAction;   // L
+                    else if (vk == 0x4E) videoAct = Config.VideoKeyNAction;   // N
+                    else if (vk == 0xDB) videoAct = Config.VideoKeyLeftBracketAction;  // [
+                    else if (vk == 0xDD) videoAct = Config.VideoKeyRightBracketAction; // ]
+                    else if (vk == 0x58) videoAct = Config.VideoKeyXAction;  // X
+                    if (videoAct != 0)
+                    {
+                        int now = Environment.TickCount;
+                        if ((uint)(now - _lastVideoKeyIntercept) <= 120) return (IntPtr)1;
+                        _lastVideoKeyIntercept = now;
+                        if (RouteVideoKey(videoAct)) return (IntPtr)1;
+                    }
+                }
             }
             return NativeMethods.CallNextHookEx(_kbHook, nCode, wParam, lParam);
+        }
+
+        private static bool RouteVideoKey(int action)
+        {
+            var form = PopupForm.ActiveVideoPreviewForm();
+            if (form == null) return false;
+            if (action == MediaPreview.VkActClose) return PopupForm.CloseActiveVideoPreview();
+            var content = form.PreviewContent;
+            return content != null && MediaPreview.RunVideoKeyAction(content, action);
         }
 
         // 面板键盘导航/预览切换用（钩子内裸键判定）
@@ -578,7 +923,7 @@ namespace HoverExplorer
         // M 标记待处理标志
         private static volatile bool _markPending;
         // 自动重复死区（按住键的重复键不重复触发，避免开关状态打乒乓）
-        private static int _lastSpaceIntercept, _lastMarkIntercept;
+        private static int _lastSpaceIntercept, _lastMarkIntercept, _lastVideoKeyIntercept;
 
         // 前台是否资源管理器窗口或桌面（空格预览只在 shell 语境拦空格；聊天/浏览器里空格是文本）。
         // 桌面图标获得焦点时，前台窗口可能是 Progman/WorkerW，也可能直接是 SHELLDLL_DefView
@@ -674,8 +1019,12 @@ namespace HoverExplorer
                     ShowHighlight(rect, IsIconTile(rect));
                     _panels.Add(p2);
                     p2.Show();
-                    NativeMethods.SetWindowPos(p2.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                    // 置顶开进 TopMost band；置顶关抬到普通窗口带最顶（不留 TOPMOST），
+                    // 否则 ShowWithoutActivation 的新面板会被前台资源管理器直接盖住
+                    if (Config.PanelTopMost)
+                        NativeMethods.SetWindowPos(p2.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                    else PopupForm.RaiseNormalBand(p2.Handle);
                 }
                 return;
             }
@@ -868,7 +1217,7 @@ namespace HoverExplorer
             _hintTimer = new System.Windows.Forms.Timer { Interval = 3000 };
             _hintTimer.Tick += delegate { GlobalHintFinish(); };
             _hintTimer.Start();
-            Tips.ShowBar(_hintHost, I18n.T(copyMode ? "hint_mode_copy" : "hint_mode_open"));
+            Tips.ShowBar(_hintHost, null, I18n.T(copyMode ? "hint_mode_copy" : "hint_mode_open"), "");
             return true;
         }
 
@@ -897,8 +1246,8 @@ namespace HoverExplorer
                 if (ok) tag.Text = _hintItems[i].Code.Substring(_hintPrefix.Length).ToUpperInvariant();
             }
             if (_hintHost != null && !_hintHost.IsDisposed)
-                Tips.ShowBar(_hintHost, I18n.T(_hintCopyMode ? "hint_mode_copy" : "hint_mode_open")
-                    + "  " + _hintPrefix.ToUpperInvariant());
+                Tips.ShowBar(_hintHost, null, I18n.T(_hintCopyMode ? "hint_mode_copy" : "hint_mode_open")
+                    + "  " + _hintPrefix.ToUpperInvariant(), "");
         }
 
         private static void GlobalHintFinish()
@@ -1087,6 +1436,13 @@ namespace HoverExplorer
             _saveTimer.Start();
         }
 
+        internal static void FlushConfigSave()
+        {
+            if (_saveTimer == null) return;
+            _saveTimer.Stop();
+            Config.Save();
+        }
+
         // 菜单全局主题化：递归所有子下拉（语言/主题等子菜单是独立 ToolStrip，不继承父级
         // ForeColor/渲染器——漏一层就是黑字白底）。DarkColorTable 属性实时读 Config，
         // 主题切换后重挂即全局换装
@@ -1115,7 +1471,6 @@ namespace HoverExplorer
             foreach (var c in _pinCards) { if (!c.IsDisposed) c.ApplyPalette(); }
             EntryListForm.NotifyChanged();
             if (_entryCardForm != null && !_entryCardForm.IsDisposed) _entryCardForm.Relayout();
-            if (_desktopHistoryIcon != null && !_desktopHistoryIcon.IsDisposed) _desktopHistoryIcon.Relayout();
             HoverExplorer.Wpf.WpfSettingsWindow.SyncTheme();
         }
 
@@ -1590,12 +1945,26 @@ namespace HoverExplorer
             catch { }
         }
 
+        private static DateTime _lastBgAutoAt = DateTime.UtcNow;
+        internal static void ResetBgAutoTimer() { _lastBgAutoAt = DateTime.UtcNow; }
+        private static void ListBgAutoTick()
+        {
+            int sec = Config.ListBgInterval;
+            if (sec <= 0 || string.IsNullOrEmpty(Config.ListBgImage) || !Directory.Exists(Config.ListBgImage)) return;
+            if ((DateTime.UtcNow - _lastBgAutoAt).TotalSeconds < sec) return;
+            _lastBgAutoAt = DateTime.UtcNow;
+            if (!ListBgPainter.Cycle(1)) return;
+            DebugLog("[bgimg] auto cycle");
+        }
+
         private static void TickImpl()
         {
             // 捕获健康检查放在所有提前 return 之前：即使菜单打开/悬停已关闭也要自愈，
             // 否则一旦捕获残留，点击被路由到卡片，用户连操作入口都点不到
             ReleaseStuckCaptures();
             RefreshPinIcons();
+            // 列表背景定时换图：按配置的秒数循环切换文件夹中的图片
+            ListBgAutoTick();
             // 跟随系统主题：Theme=auto 时轮询系统深浅色（2s 节流，注册表读取代价可忽略），变化即级联刷新
             if (Config.Theme == "auto" && (DateTime.UtcNow - _lastSysThemeAt).TotalSeconds >= 2)
             {
@@ -1603,9 +1972,15 @@ namespace HoverExplorer
                 if (Config.SystemDark != _lastSysDark) ApplyThemeChange();
             }
             // 钩子同步放在所有提前 return 之前：暂停/菜单等分支也要能卸载，钩子不能常驻。
-            // 鼠标钩子 = 拖拽会话中且左键仍按住（会话标志在下方更新，这里按松键兜底卸载）；
+            // 鼠标钩子（UI 线程）= 拖拽会话中且左键仍按住（滚轮路由用）；
+            // 点击锁存钩子（独立线程）= KeepOnLeave 下有未固定面板时置位（常驻钩子 + 开关门）；
             // 键盘钩子 = 任一面板可见
+            bool anyUnpinned = _panels.Any(p => !p.IsDisposed && !p.Pinned);
             SyncMouseHook(_dragSessionActive && (NativeMethods.GetAsyncKeyState(0x01) & 0x8000) != 0);
+            if (Config.KeepOnLeave && anyUnpinned) EnsureClickHook();
+            _clickHookActive = Config.KeepOnLeave && anyUnpinned;
+            // 先消费锁存的外部点击，再走任何可能阻塞的悬停检测/提前 return
+            ConsumeOutsideClick();
             bool anyPanelVis = false;
             for (int i = _panels.Count - 1; i >= 0; i--)
             {
@@ -1657,13 +2032,13 @@ namespace HoverExplorer
                 bool dragFromPanel = _panels.Any(p => !p.IsDisposed && p.IsDragging);
                 // 拖拽会话（左键按住，含 OLE 从面板行/Explorer 拖出）：光标进入触发区 → 立即弹
                 // 收藏·历史列表接收拖放（无悬停延时；穿透色块窗收不到 OLE 消息，只能走光标判定）
-                if (Config.EntryRectW >= 5 && Config.EntryRectH >= 5
-                    && mx >= Config.EntryRectX && mx < Config.EntryRectX + Config.EntryRectW
-                    && my >= Config.EntryRectY && my < Config.EntryRectY + Config.EntryRectH
-                    && (_entryListForm == null || _entryListForm.IsDisposed))
+                if (_entryListForm == null || _entryListForm.IsDisposed)
                 {
-                    ShowEntryList(Config.EntryRectX, Config.EntryRectY + Config.EntryRectH + 4);
-                    DebugLog("[entry] drag-enter rect " + mx + "," + my);
+                    if (HitEntryRect(Config.EntryRectX, Config.EntryRectY, Config.EntryRectW, Config.EntryRectH, mx, my))
+                    {
+                        ShowEntryList(Config.EntryRectX, Config.EntryRectY + Config.EntryRectH + 4, false, EntryListMode.FavoritesOnly);
+                        DebugLog("[entry] drag-enter favorite rect " + mx + "," + my);
+                    }
                 }
                 bool inExtPv = PopupForm.FilePreviewContainsPoint(mx, my);
                 bool inPanelPv = _panels.Any(p => p.PreviewContainsPoint(mx, my));
@@ -1798,34 +2173,43 @@ namespace HoverExplorer
             // 触发区域（桌面上的入口矩形）：区域内悬停延时弹 收藏·历史 列表，并抑制桌面图标悬停
             // _entryArmed：点击行打开 Explorer 后解除武装——鼠标须先离开区域再回来才会重新弹列表，
             // 否则列表刚关（点击 Close）鼠标仍在区域内，HoverDelay 后立刻重弹，盖住刚打开的 Explorer
-            bool inEntryRect = Config.EntryRectW >= 5 && Config.EntryRectH >= 5
-                && mx >= Config.EntryRectX && mx < Config.EntryRectX + Config.EntryRectW
-                && my >= Config.EntryRectY && my < Config.EntryRectY + Config.EntryRectH;
+            bool inFavRect = HitEntryRect(Config.EntryRectX, Config.EntryRectY, Config.EntryRectW, Config.EntryRectH, mx, my);
+            bool inEntryRect = inFavRect;
 
             if (!menuOpen)
             {
-                if (inEntryRect)
+                if (inFavRect && _entryArmed && _entryTimer == null)
                 {
-                    if (_entryArmed && _entryTimer == null)
+                    _entryTimer = new System.Windows.Forms.Timer { Interval = Math.Max(100, Config.EntryRectDelayMs) };
+                    _entryTimer.Tick += (s, e) =>
                     {
-                        _entryTimer = new System.Windows.Forms.Timer { Interval = Math.Max(100, Config.EntryRectDelayMs) };
-                        _entryTimer.Tick += (s, e) =>
+                        if (_entryTimer != null) { _entryTimer.Stop(); _entryTimer.Dispose(); }
+                        _entryTimer = null;
+                        if (_entryListForm == null || _entryListForm.IsDisposed)
+                            ShowEntryList(Config.EntryRectX, Config.EntryRectY + Config.EntryRectH + 4, false, EntryListMode.FavoritesOnly);
+                        else if (_entryListForm.Visible && !_entryListForm.ContainsFocus)
                         {
-                            if (_entryTimer != null) { _entryTimer.Stop(); _entryTimer.Dispose(); }
-                            _entryTimer = null;
-                            if (_entryListForm == null || _entryListForm.IsDisposed)
-                                ShowEntryList(Config.EntryRectX, Config.EntryRectY + Config.EntryRectH + 4);
-                        };
-                        _entryTimer.Start();
-                    }
+                            // 列表已显示但非激活（用户点过别的窗口）：触发时重新置前激活
+                            try
+                            {
+                                if (_entryListForm.TopMost)
+                                    NativeMethods.SetWindowPos(_entryListForm.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                                        NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+                                _entryListForm.Activate();
+                            }
+                            catch { }
+                        }
+                    };
+                    _entryTimer.Start();
                 }
-                else
+                else if (!inFavRect && _entryTimer != null && (_entryListForm == null || _entryListForm.IsDisposed))
+                {
+                    _entryTimer.Stop(); _entryTimer.Dispose(); _entryTimer = null;
+                }
+
+                if (!inEntryRect)
                 {
                     _entryArmed = true;   // 移出区域：重新武装
-                    if (_entryTimer != null && (_entryListForm == null || _entryListForm.IsDisposed))
-                    {
-                        _entryTimer.Stop(); _entryTimer.Dispose(); _entryTimer = null;
-                    }
                 }
             }
 
@@ -1899,6 +2283,10 @@ namespace HoverExplorer
             // 桌面图标同样按触发区域判定：空格预览会画出中/大图标的触发带，
             // 鼠标悬停也必须从同一块区域触发，不能整块图标都算热区。
             bool iconTile = IsIconTile(hoverRect);
+            // 中键快捷动作复用最新悬停目标/触发区（每个 tick 覆盖，非模态缓存）
+            _lastTrigPath = hoverPath;
+            _lastTrigRect = hoverRect;
+            _lastTrigIcon = iconTile;
             // 触发区判定：列表看左右带、图标看四边带；两者共用文件夹/文件设置
             if (hoverFile != null)
             {
@@ -2020,9 +2408,11 @@ namespace HoverExplorer
                         ShowHighlight(hoverRect, IsIconTile(hoverRect));
                         _panels.Add(p2);
                         p2.Show();
-
-                        NativeMethods.SetWindowPos(p2.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                        // 置顶开进 TopMost band；置顶关抬到普通窗口带最顶，避免被前台资源管理器盖住
+                        if (Config.PanelTopMost)
+                            NativeMethods.SetWindowPos(p2.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                        else PopupForm.RaiseNormalBand(p2.Handle);
                         DebugLog("[panel] OPENED at " + p2.Left + "," + p2.Top + " size " + p2.Width + "x" + p2.Height
                             + " visible=" + p2.Visible + " topmost=" + p2.TopMost);
                         // 诊断：z 序在面板上方的窗口
@@ -2256,6 +2646,10 @@ namespace HoverExplorer
             {
                 _panels.Add(form);
                 form.Show();
+                if (Config.PanelTopMost)
+                    NativeMethods.SetWindowPos(form.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                        NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+                else PopupForm.RaiseNormalBand(form.Handle);
                 sender.SetActiveDir(path);
                 EntryListForm.RecordRecent(path);   // 历史 MRU 记录
                 DebugLog("[cascade] 子面板已显示 level=" + (level + 1) + " at " + form.Left + "," + form.Top + " 面板总数=" + _panels.Count);
@@ -2313,11 +2707,16 @@ namespace HoverExplorer
         }
 
         // ===== 历史/收藏文件夹入口 =====
+        internal static SynchronizationContext UiSyncContext;
         private static EntryListForm _entryListForm;
+        private static string _entryFontColSig;   // 收藏面板字体/列宽签名，变化时即时重建
         private static System.Windows.Forms.Timer _entryTimer;
+        private static bool HitEntryRect(int x, int y, int w, int h, int mx, int my)
+        {
+            return w >= 5 && h >= 5 && mx >= x && mx < x + w && my >= y && my < y + h;
+        }
         private static EntryIndicatorForm _entryIndicator;
         private static EntryCardForm _entryCardForm;   // 折叠后的常驻卡片
-        private static DesktopHistoryIconForm _desktopHistoryIcon;   // 桌面"历史"虚拟文件夹
         private static DateTime _lastExplorerPathAt;   // 前台 Explorer 路径轮询节流
 
         // 窗口边角风格切换 → 重刷存活窗口的 DWM 圆角偏好并重画描边（新弹出的窗口自动用新风格）
@@ -2354,7 +2753,6 @@ namespace HoverExplorer
             }
             if (_entryCardForm != null && !_entryCardForm.IsDisposed && _entryCardForm.IsHandleCreated)
                 _entryCardForm.ApplyPalette();
-            if (_desktopHistoryIcon != null && !_desktopHistoryIcon.IsDisposed) _desktopHistoryIcon.Relayout();
         }
 
         // 设置面板即改即生效：统一落盘 + 桌面色块/托盘文案刷新，按需重注册热键、刷新存活面板
@@ -2362,9 +2760,10 @@ namespace HoverExplorer
         private static ToolStripMenuItem _trayPreviewItem;
 
         internal static void ApplySettingsLive(bool hotkeys, bool panels)
-        {            Config.Save();
+        {
+            Config.Save();
+            ListBgPainter.Invalidate();
             UpdateEntryIndicator();
-            UpdateDesktopHistoryIcon();
             // 设置窗改了 Explorer 悬停 / 文件预览 → 托盘勾选态跟上（程序化赋值触发
             // CheckedChanged 把同值写回 Config，无副作用）
             if (_trayExplorerItem != null) _trayExplorerItem.Checked = Config.ExplorerEnabled;
@@ -2384,9 +2783,23 @@ namespace HoverExplorer
                 foreach (var p in _panels) { if (!p.IsDisposed) p.RefreshPanel(); }
             }
             PopupForm.RefreshPreviewInfoBars();   // 信息+操作栏开关/语言切换即时生效
+            // 收藏面板字体或列宽设定变化 → 清字体缓存并按新配置重建（仅面板存活时）
+            string sig = Config.UiFontName + "|" + Config.UiFontSize + "|" + Config.ListFontOverrides
+                + "|" + Config.ListItemFontName + "|" + Config.ListItemFontSize
+                + "|" + Config.ListMetaFontName + "|" + Config.ListMetaFontSize
+                + "|" + Config.ListHintFontName + "|" + Config.ListHintFontSize
+                + "|" + Config.ListTitleFontName + "|" + Config.ListTitleFontSize
+                + "|" + Config.ListChipFontName + "|" + Config.ListChipFontSize
+                + "|" + Config.EntryColW;
+            if (sig != _entryFontColSig)
+            {
+                _entryFontColSig = sig;
+                if (_entryListForm != null && !_entryListForm.IsDisposed)
+                    _entryListForm.ApplyFontAndColumnChange();
+            }
         }
 
-        // 触发区域有效 → 桌面显示/更新穿透色块；无效（w<20）→ 移除
+        // 触发区域有效 → 桌面显示/更新穿透色块；无效（w<5）→ 移除
         internal static void UpdateEntryIndicator()
         {
             UpdateEntryIndicator(new Rectangle(Config.EntryRectX, Config.EntryRectY, Config.EntryRectW, Config.EntryRectH), Config.EntryRectColor);
@@ -2395,42 +2808,27 @@ namespace HoverExplorer
         // 带暂存值的重载：设置面板里区域/颜色未确定前，桌面色块先按暂存值实时预览（取消时按 Config 还原）
         internal static void UpdateEntryIndicator(Rectangle rect, int argb)
         {
+            ApplyIndicator(ref _entryIndicator, rect, argb);
+        }
+
+        private static void ApplyIndicator(ref EntryIndicatorForm indicator, Rectangle rect, int argb)
+        {
             bool valid = rect.Width >= 5 && rect.Height >= 5;
             if (!valid)
             {
-                if (_entryIndicator != null)
+                if (indicator != null)
                 {
-                    try { _entryIndicator.Close(); _entryIndicator.Dispose(); } catch { }
-                    _entryIndicator = null;
+                    try { indicator.Close(); indicator.Dispose(); } catch { }
+                    indicator = null;
                 }
                 return;
             }
-            if (_entryIndicator == null || _entryIndicator.IsDisposed)
+            if (indicator == null || indicator.IsDisposed)
             {
-                _entryIndicator = new EntryIndicatorForm();
-                _entryIndicator.Show();
+                indicator = new EntryIndicatorForm();
+                indicator.Show();
             }
-            _entryIndicator.Apply(rect, argb);
-        }
-
-        // 桌面"历史"虚拟文件夹：开关变化时创建/移除；语言/主题/配色变化后重绘
-        internal static void UpdateDesktopHistoryIcon()
-        {
-            if (!Config.DesktopHistoryIcon)
-            {
-                if (_desktopHistoryIcon != null)
-                {
-                    try { _desktopHistoryIcon.Close(); _desktopHistoryIcon.Dispose(); } catch { }
-                    _desktopHistoryIcon = null;
-                }
-                return;
-            }
-            if (_desktopHistoryIcon == null || _desktopHistoryIcon.IsDisposed)
-            {
-                _desktopHistoryIcon = new DesktopHistoryIconForm();
-                _desktopHistoryIcon.Show();
-            }
-            _desktopHistoryIcon.Relayout();
+            indicator.Apply(rect, argb);
         }
 
         private static EntryIndicatorForm _pauseIndicator;
@@ -2461,18 +2859,18 @@ namespace HoverExplorer
         // 弹出 收藏·历史 列表（触发区域悬停 / 全局热键 / 拖拽进入）
         internal static void ShowEntryList(int x, int y)
         {
-            ShowEntryList(x, y, false, false);
+            ShowEntryList(x, y, false, EntryListMode.FavoritesOnly);
         }
 
         // underCursor=true（快捷键弹出）：列表水平居中于光标、主体在鼠标下方，光标压进顶部
         internal static void ShowEntryList(int x, int y, bool underCursor)
         {
-            ShowEntryList(x, y, underCursor, false);
+            ShowEntryList(x, y, underCursor, EntryListMode.FavoritesOnly);
         }
 
-        // 桌面"历史"虚拟文件夹专用：historyOnly=true 面板只显示历史、隐藏收藏分组
+        // 历史·收藏分离后的统一入口：mode 决定列表内容（合并模式仅作兼容保留）
         // 标题带（表头 26px 拖动区）——光标在列表外会被离开判定在关闭延迟后收起
-        internal static void ShowEntryList(int x, int y, bool underCursor, bool historyOnly)
+        internal static void ShowEntryList(int x, int y, bool underCursor, EntryListMode mode)
         {
             CloseEntryList();
             // 面板行拖出进行中：保留源面板（保 GiveFeedback 光标反馈），只弹列表；
@@ -2481,10 +2879,9 @@ namespace HoverExplorer
             EntryListForm f;
             try
             {
-                f = new EntryListForm(OpenFolderInExplorer);
+                f = new EntryListForm(OpenFolderInExplorer, mode);
             }
             catch (Exception ex) { DebugLog("[entry] construct fail: " + ex + "\n" + ex.StackTrace); return; }
-            if (historyOnly) f.SetHistoryOnly(true);
             // 文件对话框仍开着时，从历史·收藏选中的条目填入对话框，而不是打开文件/文件夹。
             // ResolveActiveDialog 会在首次打开、尚未点过任何文件时从前台窗口探测对话框
             IntPtr dlgHwnd = DialogSupport.ResolveActiveDialog();
@@ -2499,7 +2896,7 @@ namespace HoverExplorer
                 if (underCursor)
                 {
                     x -= f.Width / 2;
-                    y -= 20;   // 落在标题带内，避开首行的 400ms 行悬停
+                    y -= 20;   // 落在标题带内，避开首行的行悬停延时
                 }
                 var wa = Screen.GetWorkingArea(new Point(x, y));
                 if (x + f.Width > wa.Right - 8) x = wa.Right - f.Width - 8;
@@ -2510,8 +2907,10 @@ namespace HoverExplorer
             catch { }
             f.Location = new Point(x, y);
             f.Show();
-            NativeMethods.SetWindowPos(f.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+            // 仅在置顶开启时进 TopMost band：关闭置顶（记住状态）后固定面板不再被强推到所有窗口之上
+            if (f.TopMost)
+                NativeMethods.SetWindowPos(f.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
             _entryArmed = true;   // 主动弹出（热键/卡片点击/区域悬停）= 新会话，恢复正常武装语义
             DebugLog("[entry] list shown at " + x + "," + y);
         }
@@ -2548,8 +2947,16 @@ namespace HoverExplorer
                 && _entryCardForm.RectangleToScreen(_entryCardForm.ClientRectangle).Contains(Cursor.Position);
         }
 
+        internal static void CloseEntrySubList()
+        {
+            var subs = _panels.Where(p => !p.IsDisposed && !p.Pinned &&
+                string.Equals(p.Tag as string, "EntrySubList", StringComparison.Ordinal)).ToList();
+            foreach (var p in subs) p.ClosePanel();
+            _panels.RemoveAll(p => subs.Contains(p));
+        }
+
         // 入口列表行悬停：行右侧弹该文件夹的级联子列表（不记 MRU，避免悬停致列表重排跳动）
-        internal static void ShowEntrySubList(Point rowRightTop, string path)
+        internal static void ShowEntrySubList(Point rowRightTop, string path, Rectangle? anchor = null)
         {
             if (string.IsNullOrEmpty(path) || !Directory.Exists(path)) return;
             var exist = _panels.FirstOrDefault(p => !p.IsDisposed && !p.Pinned && p.Level == 0);
@@ -2560,12 +2967,27 @@ namespace HoverExplorer
             foreach (var p in nonPinned) p.ClosePanel();
             _panels.RemoveAll(p => !p.Pinned && !p.IsDragging);
             var p2 = new PopupForm(0, OpenSub, DropResolver, ScheduleCloseAfter);
+            p2.Tag = "EntrySubList";
             if (p2.ShowPanel(path, rowRightTop.X + 12, rowRightTop.Y - 4))
             {
-                // 优先显示在收藏·历史列表右侧，并与列表保持一个明显的间隙（不贴边/不重叠）；
-                // 只有右侧空间确实不够时才翻到列表左侧，两侧都放不下再退到列表下方。
-                if (_entryListForm != null && !_entryListForm.IsDisposed && _entryListForm.Visible)
+                if (anchor.HasValue && !anchor.Value.IsEmpty)
                 {
+                    // 收藏行悬停：贴着该行右缘定位（空间不足翻到左侧），而不是跳到整个列表窗口外
+                    var ar = anchor.Value;
+                    var wa = Screen.FromRectangle(ar).WorkingArea;
+                    // 图标模式已由 _fnAdjacentColumnPos 算好相邻列位置（rowRightTop），不再无条件贴行右缘盖住相邻列
+                    int x = rowRightTop.X, y = rowRightTop.Y;
+                    if (x + p2.Width > wa.Right) x = ar.Left - p2.Width - Dpi.S(8);
+                    if (x < wa.Left)
+                        x = Math.Max(wa.Left + 4, Math.Min(ar.Right + Dpi.S(8), wa.Right - p2.Width - 4));
+                    if (y + p2.Height > wa.Bottom) y = wa.Bottom - p2.Height - 4;
+                    if (y < wa.Top) y = wa.Top + 4;
+                    p2.Location = new Point(x, y);
+                }
+                else if (_entryListForm != null && !_entryListForm.IsDisposed && _entryListForm.Visible)
+                {
+                // 旧行为：优先显示在收藏·历史列表右侧，并与列表保持一个明显的间隙；
+                // 只有右侧空间确实不够时才翻到列表左侧，两侧都放不下再退到列表下方。
                     var er = _entryListForm.Bounds;
                     var wa = Screen.FromRectangle(er).WorkingArea;
                     int gap = Dpi.S(12);
@@ -2658,7 +3080,65 @@ namespace HoverExplorer
             else p2.Dispose();
         }
 
-        // 文件夹卡片徽章悬停：在卡片下方（与卡片左对齐）弹出该文件夹的列表
+        // 是否已显示某文件夹的悬停列表（☰ 定位按钮防重复触发用）
+        internal static bool FolderListShowing(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            return _panels.Any(p => !p.IsDisposed && p.Visible
+                && string.Equals(p.CurrentPath, dir, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 预览窗"定位"按钮：打开预览文件所在文件夹的列表，并选中+滚动到该文件行。
+        // 视频预览不随 ClosePanel 关闭（转独立窗），新列表贴着预览窗左侧弹出
+        internal static void ShowFolderListAndLocate(string file, PreviewForm pv)
+        {
+            if (string.IsNullOrEmpty(file) || !File.Exists(file)) return;
+            if (pv == null || pv.IsDisposed) return;
+            string dir;
+            try { dir = Path.GetDirectoryName(file); } catch { return; }
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            // 先把预览窗从所属面板/独立注册表上摘下：防止下面的 ClosePanel 把它一并关掉
+            PopupForm.DetachPreview(pv);
+            var nonPinned = _panels.Where(p => !p.Pinned).ToList();
+            foreach (var p in nonPinned) p.ClosePanel();
+            _panels.RemoveAll(p => !p.Pinned);
+            var p2 = new PopupForm(0, OpenSub, DropResolver, ScheduleCloseAfter);
+            if (p2.ShowPanel(dir, pv.Left, pv.Top))
+            {
+                var wa = Screen.FromControl(pv).WorkingArea;
+                int x = pv.Left - p2.Width - Dpi.S(8);
+                if (x < wa.Left) x = Math.Min(pv.Right + Dpi.S(8), wa.Right - p2.Width);
+                if (x < wa.Left) x = wa.Left + Dpi.S(4);
+                int y = Math.Max(wa.Top + Dpi.S(4), Math.Min(pv.Top, wa.Bottom - p2.Height - Dpi.S(4)));
+                p2.Location = new Point(x, y);
+                _panels.Add(p2);
+                p2.Show();
+                // 接管预览窗为该面板的内嵌预览：面板悬停面包含预览窗 → 鼠标留在预览窗上列表不会自动关闭
+                p2.AdoptPreviewForm(pv);
+                p2.LocateFile(file);
+                DebugLog("[preview-locate] open " + dir + " locate " + file);
+            }
+            else p2.Dispose();
+        }
+
+        // 卡片触发的列表/预览窗定位：贴卡片右侧（放不下翻左侧），纵向与卡片顶对齐并钳进工作区，
+        // 尽量不覆盖卡片本体——列表/预览非置顶时会被卡片压住干扰视觉
+        internal static void PositionBesideCard(Form f, HoverExplorer.PinCardForm card)
+        {
+            if (f == null || f.IsDisposed || card == null || card.IsDisposed) return;
+            var wa = Screen.FromControl(card).WorkingArea;
+            int gap = Dpi.S(8);
+            int x = card.Right + gap;
+            if (x + f.Width > wa.Right) x = card.Left - f.Width - gap;   // 右侧放不下翻左侧
+            if (x < wa.Left || x + f.Width > wa.Right)
+                x = Math.Max(wa.Left + 4, Math.Min(card.Right + gap, wa.Right - f.Width - 4));   // 两侧都放不下：贴右缘
+            int y = card.Top;
+            if (y + f.Height > wa.Bottom) y = wa.Bottom - f.Height - 4;
+            if (y < wa.Top) y = wa.Top + 4;
+            f.Location = new Point(x, y);
+        }
+
+        // 文件夹卡片徽章悬停：弹出该文件夹的列表（贴卡片右侧/左侧，不覆盖卡片）
         internal static void ShowCardFolderList(HoverExplorer.PinCardForm card, string path)
         {
             if (card == null || card.IsDisposed || string.IsNullOrEmpty(path) || !Directory.Exists(path)) return;
@@ -2668,8 +3148,9 @@ namespace HoverExplorer
             foreach (var p in nonPinned) p.ClosePanel();
             _panels.RemoveAll(p => !p.Pinned);
             var p2 = new PopupForm(0, OpenSub, DropResolver, ScheduleCloseAfter);
-            if (p2.ShowPanel(path, card.Left, card.Bottom + 4))
+            if (p2.ShowPanel(path, card.Right + Dpi.S(8), card.Top))
             {
+                PositionBesideCard(p2, card);
                 _panels.Add(p2);
                 p2.Show();
                 EntryListForm.RecordRecent(path);
@@ -2756,12 +3237,60 @@ namespace HoverExplorer
                 l = Config.TrigListLeft; rr = Config.TrigListRight; t = 0; b = 0;
             }
             int unit = iconTile ? Config.TrigUnitIcon : Config.TrigUnitList;
-            int leftB = r.Left + Config.TriggerPx(r.Width, l, unit);
-            int rightB = rr > 0 ? r.Left + Config.TriggerPx(r.Width, rr, unit) : r.Right;
-            int topB = r.Top + Config.TriggerPx(r.Height, t, unit);
-            int bottomB = b > 0 ? r.Top + Config.TriggerPx(r.Height, b, unit) : r.Bottom;
-            if (rightB > r.Right) rightB = r.Right;
-            if (bottomB > r.Bottom) bottomB = r.Bottom;
+            int leftB, rightB, topB, bottomB;
+
+            if (iconTile && unit == 1)
+            {
+                // px 数值来自设置面板的参考条目尺寸。大图标、中图标、桌面图标的
+                // 真实 tile 宽高不同，直接把 96px 当绝对坐标会被 clamp 成竖条；
+                // 这里还原“触发区尺寸 + 靠哪条边”，让同一设置跨视图保持一致。
+                int refW = Math.Max(1, Config.TrigIconRefW);
+                int refH = Math.Max(1, Config.TrigIconRefH);
+                int rightEdge = rr > 0 ? rr : refW;
+                int bottomEdge = b > 0 ? b : refH;
+                int zoneW = Math.Max(1, rightEdge - l);
+                int zoneH = Math.Max(1, bottomEdge - t);
+                int wpx = Math.Min(r.Width, Math.Max(1, Dpi.S(zoneW)));
+                int hpx = Math.Min(r.Height, Math.Max(1, Dpi.S(zoneH)));
+
+                // 右/下边界离参考条目边缘更近 → 贴右/下并保持原间距；否则贴左/上。
+                if (refW - rightEdge < l)
+                {
+                    int gap = Dpi.S(Math.Max(0, refW - rightEdge));
+                    rightB = r.Right - gap;
+                    leftB = rightB - wpx;
+                }
+                else
+                {
+                    leftB = r.Left + Dpi.S(l);
+                    rightB = leftB + wpx;
+                }
+                if (refH - bottomEdge < t)
+                {
+                    int gap = Dpi.S(Math.Max(0, refH - bottomEdge));
+                    bottomB = r.Bottom - gap;
+                    topB = bottomB - hpx;
+                }
+                else
+                {
+                    topB = r.Top + Dpi.S(t);
+                    bottomB = topB + hpx;
+                }
+
+                if (leftB < r.Left) { leftB = r.Left; rightB = Math.Min(r.Right, leftB + wpx); }
+                if (rightB > r.Right) { rightB = r.Right; leftB = Math.Max(r.Left, rightB - wpx); }
+                if (topB < r.Top) { topB = r.Top; bottomB = Math.Min(r.Bottom, topB + hpx); }
+                if (bottomB > r.Bottom) { bottomB = r.Bottom; topB = Math.Max(r.Top, bottomB - hpx); }
+            }
+            else
+            {
+                leftB = r.Left + Config.TriggerPx(r.Width, l, unit);
+                rightB = rr > 0 ? r.Left + Config.TriggerPx(r.Width, rr, unit) : r.Right;
+                topB = r.Top + Config.TriggerPx(r.Height, t, unit);
+                bottomB = b > 0 ? r.Top + Config.TriggerPx(r.Height, b, unit) : r.Bottom;
+                if (rightB > r.Right) rightB = r.Right;
+                if (bottomB > r.Bottom) bottomB = r.Bottom;
+            }
             // 手工改配置导致边界交叉时退回整条目，避免整块区域都无法触发
             if (rightB <= leftB || bottomB <= topB) return r;
             return new Rectangle(leftB, topB, rightB - leftB, bottomB - topB);
@@ -2775,7 +3304,7 @@ namespace HoverExplorer
         }
 
         // 指针是否落在内缩触发区内；全部为 0 时整条目触发
-        private static bool InTriggerZone(Rectangle r, int px, int py, bool iconTile)
+        internal static bool InTriggerZone(Rectangle r, int px, int py, bool iconTile)
         {
             if (r.IsEmpty) return true;
             if (TriggersOff(iconTile)) return true;
@@ -2789,6 +3318,38 @@ namespace HoverExplorer
             if (r.IsEmpty) return;
             HideHighlight();
             try { _highlight = new HighlightOverlay(r, iconTile); _highlight.Show(); } catch { }
+        }
+
+        // 独立收藏面板的触发带固定在行右侧（与 WinUI 的 ListBandW 一致）：
+        // 高亮必须画在右侧触发带，而不能沿用 HE 列表的 TrigListLeft/Right 配置画到左侧
+        internal static void ShowFavoritesHighlight(Rectangle r, int bandW)
+        {
+            if (r.IsEmpty || bandW <= 0) return;
+            HideHighlight();
+            try
+            {
+                int w = Math.Min(r.Width, bandW);
+                var inner = new Rectangle(r.Right - w, r.Top, w, r.Height);
+                _highlight = new HighlightOverlay(r, false, inner);
+                _highlight.Show();
+            }
+            catch { }
+        }
+
+        // 图标模式 tile 的触发区内缩在 tile 内，高亮必须画在实际触发矩形上，
+        // 而不能沿用 HE 全局 TrigIcon* 配置
+        internal static void ShowFavoritesTriggerHighlight(Rectangle row, Rectangle trigger)
+        {
+            if (row.IsEmpty || trigger.IsEmpty) return;
+            HideHighlight();
+            try
+            {
+                var inner = Rectangle.Intersect(trigger, row);
+                if (inner.IsEmpty) inner = trigger;
+                _highlight = new HighlightOverlay(row, false, inner);
+                _highlight.Show();
+            }
+            catch { }
         }
 
         internal static void HideHighlight()
@@ -3065,6 +3626,61 @@ namespace HoverExplorer
             }
         }
 
+        // 中键快捷动作统一派发：0=无 1=重命名 2=删除到回收站 3=设置 4=重启 5=关闭
+        // rename 由各区域提供自己的就地改名入口；没有时走通用改名对话框
+        internal static void RunMiddleAction(int action, string path, Action rename)
+        {
+            switch (action)
+            {
+                case 1:
+                    if (rename != null) rename();
+                    else if (!string.IsNullOrEmpty(path)) PopupForm.RenameInteractive(path);
+                    break;
+                case 2:
+                    if (!string.IsNullOrEmpty(path))
+                    {
+                        try
+                        {
+                            if (File.Exists(path) || Directory.Exists(path)) PreviewForm.RecycleFile(path);
+                        }
+                        catch { }
+                    }
+                    break;
+                case 3: OpenSettings(); break;
+                case 4: Application.Restart(); break;
+                case 5: Application.Exit(); break;
+                case 6:
+                    Config.Theme = Config.IsDark ? "light" : "dark";
+                    ApplyThemeChange();
+                    break;
+                case 7:
+                    if (!string.IsNullOrEmpty(path) && !IsPinned(path)) TogglePin(path);
+                    break;
+                case 8:   // 设为列表背景：文件夹=幻灯片目录，图片文件=单图
+                    if (!string.IsNullOrEmpty(path))
+                    {
+                        bool ok = Directory.Exists(path);
+                        if (!ok && File.Exists(path))
+                        {
+                            string ext = Path.GetExtension(path).ToLowerInvariant();
+                            ok = Array.IndexOf(ListBgPainter.ImgExts, ext) >= 0;
+                        }
+                        if (ok)
+                        {
+                            Config.ListBgImage = path;
+                            Config.Save();
+                            ListBgPainter.Invalidate();
+                            ResetBgAutoTimer();
+                            RefreshBgPanels();
+                        }
+                    }
+                    break;
+                case 9:   // 进入多选：在包含该路径的面板里进入多选模式并勾选该行
+                    PopupForm.EnterMultiSelAt(path);
+                    break;
+            }
+        }
+
         // ---- 托盘中键轮询检测 ----
         // 实测（见 [tray] 日志）：Win11 Shell 把托盘图标的移动/左键事件经回调消息转发给应用，
         // 中键事件则被 Shell 直接吞掉、永远不转发，回调拦截方案对中键无效。
@@ -3073,6 +3689,13 @@ namespace HoverExplorer
         private static System.Windows.Forms.Timer _trayMidTimer;
         private static bool _trayMidWasDown;
         private static bool _trayMidDownInTray;
+        private static bool _trayMidDownInTrigger;
+        // 触发区左键长按（与列表/标题的 MiddleHoldBinding 同一语义）
+        private static bool _trigLeftWasDown;
+        private static bool _trigLeftDownInTrigger;
+        private static int _trigLeftDownTick;
+        private static int _trigLeftDownX, _trigLeftDownY;
+        private static bool _trigLeftHoldFired;
 
         private static void StartTrayMiddlePoll()
         {
@@ -3082,14 +3705,69 @@ namespace HoverExplorer
             {
                 bool down = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MBUTTON) & 0x8000) != 0;
                 if (down && !_trayMidWasDown)
-                    _trayMidDownInTray = CursorInTrayArea();
-                else if (!down && _trayMidWasDown && _trayMidDownInTray)
                 {
-                    _trayMidDownInTray = false;
-                    DebugLog("[tray] middle click in tray area, action=" + Config.TrayMiddleAction);
-                    DoTrayMiddleAction();
+                    _trayMidDownInTray = CursorInTrayArea();
+                    _trayMidDownInTrigger = !_trayMidDownInTray && !string.IsNullOrEmpty(_lastTrigPath);
+                }
+                else if (!down && _trayMidWasDown)
+                {
+                    if (_trayMidDownInTray)
+                    {
+                        _trayMidDownInTray = false;
+                        DebugLog("[tray] middle click in tray area, action=" + Config.TrayMiddleAction);
+                        DoTrayMiddleAction();
+                    }
+                    else if (_trayMidDownInTrigger)
+                    {
+                        int act = Config.MidClickTriggerAction;
+                        if (act > 0)
+                        {
+                            NativeMethods.POINT p;
+                            NativeMethods.GetCursorPos(out p);
+                            if (InTriggerZone(_lastTrigRect, p.X, p.Y, _lastTrigIcon))
+                            {
+                                DebugLog("[mid] trigger zone click action=" + act + " path=" + _lastTrigPath);
+                                RunMiddleAction(act, _lastTrigPath, null);
+                            }
+                        }
+                        _trayMidDownInTrigger = false;
+                    }
                 }
                 _trayMidWasDown = down;
+
+                // 左键长按触发区：设置页列名已改为"左键长按"，这里与 MiddleHoldBinding 同语义
+                bool ldown = (NativeMethods.GetAsyncKeyState(0x01 /*VK_LBUTTON*/) & 0x8000) != 0;
+                NativeMethods.POINT cp;
+                NativeMethods.GetCursorPos(out cp);
+                if (ldown && !_trigLeftWasDown)
+                {
+                    _trigLeftDownX = cp.X; _trigLeftDownY = cp.Y;
+                    _trigLeftDownInTrigger = !string.IsNullOrEmpty(_lastTrigPath) &&
+                        InTriggerZone(_lastTrigRect, cp.X, cp.Y, _lastTrigIcon);
+                    _trigLeftDownTick = Environment.TickCount;
+                    _trigLeftHoldFired = false;
+                }
+                else if (ldown && _trigLeftDownInTrigger && !_trigLeftHoldFired
+                    && Environment.TickCount - _trigLeftDownTick >= Math.Max(100, Config.MidHoldDelayMs)
+                    && Config.MidHoldTriggerAction > 0)
+                {
+                    // 按住图标拖动 ≠ 长按触发区：位移超过 4px 或已开始文件拖放就取消
+                    if (Math.Abs(cp.X - _trigLeftDownX) > 4 || Math.Abs(cp.Y - _trigLeftDownY) > 4 ||
+                        PopupForm.ListDragActive || PreviewForm.ExtDragActive)
+                    {
+                        _trigLeftDownInTrigger = false;
+                        DebugLog("[mid] trigger zone left hold cancelled by drag");
+                    }
+                    else if (InTriggerZone(_lastTrigRect, cp.X, cp.Y, _lastTrigIcon))
+                    {
+                        _trigLeftHoldFired = true;
+                        MiddleHoldBinding.SuppressNextLeftUp();
+                        DebugLog("[mid] trigger zone left hold action=" + Config.MidHoldTriggerAction + " path=" + _lastTrigPath);
+                        RunMiddleAction(Config.MidHoldTriggerAction, _lastTrigPath, null);
+                    }
+                }
+                else if (!ldown && _trigLeftWasDown) _trigLeftDownInTrigger = false;
+                _trigLeftWasDown = ldown;
             };
             _trayMidTimer.Start();
         }
@@ -3252,7 +3930,6 @@ namespace HoverExplorer
                     EntryListForm.NotifyChanged();
                     ApplyTrayIcon();   // 语言切换后刷新托盘 tooltip（含更新提示文案）
                     if (_entryCardForm != null && !_entryCardForm.IsDisposed) _entryCardForm.Relayout();
-                    if (_desktopHistoryIcon != null && !_desktopHistoryIcon.IsDisposed) _desktopHistoryIcon.Relayout();
                     if (HoverExplorer.Wpf.WpfSettingsWindow.IsOpen)
                         HoverExplorer.Wpf.WpfSettingsWindow.Rebuild();
                     refreshExitText();
@@ -3362,7 +4039,7 @@ namespace HoverExplorer
     {
         public event Action HotkeyPressed;       // 悬停开关
         public event Action CardHotkeyPressed;   // 剪贴板→卡片
-        public event Action EntryHotkeyPressed;  // 收藏·历史 列表
+        public event Action EntryHotkeyPressed;  // 收藏列表
         private const int HoverId = 0xB001;
         private const int CardId = 0xB002;
         private const int EntryId = 0xB003;

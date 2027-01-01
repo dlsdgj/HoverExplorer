@@ -51,6 +51,9 @@
                     <c:ColorRow x:Name="Stripe" c:Cfg.Key="card:Strip" c:Cfg.I18n="cp_lbl_strip" Label="左侧色条" Text="rgba(192,94,41,255)"/>
                     <c:SettingRow c:Cfg.I18n="cp_strip_w"><c:Stepper c:Cfg.Key="card:StripWidth" Value="3" Min="0" Max="12"/></c:SettingRow>
                     <c:SettingRow c:Cfg.I18n="cp_radius"><c:Stepper c:Cfg.Key="card:Radius" Value="3" Min="0" Max="20"/></c:SettingRow>
+                    <c:SettingRow c:Cfg.I18n="card_badge_hover_delay_row" c:Cfg.Desc="card_badge_hover_delay_desc">
+                        <c:Stepper c:Cfg.Key="CardBadgeHoverDelayMs" Value="400" Min="100" Max="2000" Step="50" Suffix=" ms"/>
+                    </c:SettingRow>
                     <TextBlock Style="{DynamicResource Desc}" Margin="14,0,14,6" TextWrapping="Wrap" c:Cfg.I18n="card_keys_desc"/>
                     <WrapPanel Margin="14,0,14,8">
                         <Button c:Cfg.I18n="copy_template" c:Cfg.Action="card:template" Margin="0,0,6,4"/>
@@ -75,46 +78,38 @@
         </StackPanel>
     </DataTemplate>
 
-    <!-- ============ 历史•收藏 ============ -->
+    <!-- ============ 历史 / 收藏：两个列表、两套触发区与快捷键 ============ -->
     <DataTemplate x:Key="HistoryPage">
-        <HeaderedContentControl Header="历史•收藏" c:Cfg.I18n="group_entry" Style="{DynamicResource Card}">
-            <StackPanel>
-                <c:SettingRow c:Cfg.I18n="entry_hotkey">
-                    <StackPanel Orientation="Horizontal">
-                        <ToggleButton c:Cfg.Key="EntryHotkeyEnabled" Style="{DynamicResource Switch}" IsChecked="True" Margin="0,0,10,0"/>
-                        <!-- 键帽组：点击重新录制，× 清除 -->
-                        <Border Style="{DynamicResource KeyCapGroup}" c:Cfg.ShowIf="EntryHotkeyOn" c:Cfg.Action="hk:entry:reset">
-                            <StackPanel Orientation="Horizontal">
-                                <Border Style="{DynamicResource KeyCap}"><TextBlock c:Cfg.Key="HkEntry:0" Text="Ctrl" HorizontalAlignment="Center"/></Border>
-                                <Border Style="{DynamicResource KeyCap}"><TextBlock c:Cfg.Key="HkEntry:1" Text="Alt" HorizontalAlignment="Center"/></Border>
-                                <Border Style="{DynamicResource KeyCap}"><TextBlock c:Cfg.Key="HkEntry:2" Text="E" HorizontalAlignment="Center"/></Border>
-                                <Button Style="{DynamicResource KeyCapClear}" c:Cfg.Action="hk:entry:del"/>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-                </c:SettingRow>
-                <c:SettingRow c:Cfg.I18n="entry_area" c:Cfg.Key="EntryRectInfo">
-                    <StackPanel Orientation="Horizontal">
-                        <Border x:Name="AreaColorSwatch" Width="24" Height="24" CornerRadius="3" Background="Transparent" BorderBrush="{DynamicResource InputLineBrush}" BorderThickness="1" Margin="0,0,10,0" Cursor="Hand" c:Cfg.Action="area:color"/>
-                        <Button c:Cfg.I18n="area_clear" c:Cfg.Action="area:clear" Margin="0,0,6,0"/>
-                        <Button c:Cfg.I18n="area_pick" c:Cfg.Action="area:pick" Style="{DynamicResource PrimaryButton}"/>
-                    </StackPanel>
-                </c:SettingRow>
-                <c:SettingRow c:Cfg.I18n="entry_delay_row" c:Cfg.Desc="entry_delay_desc" c:Cfg.ShowIf="EntryRectSet">
-                    <c:Stepper c:Cfg.Key="EntryRectDelayMs" Value="50" Min="0" Max="2000" Step="10" Suffix=" ms"/>
-                </c:SettingRow>
-                <c:SettingRow c:Cfg.I18n="group_hover_delay_row" c:Cfg.Desc="group_hover_delay_desc">
-                    <c:Stepper c:Cfg.Key="GroupHoverDelayMs" Value="0" Min="0" Max="2000" Step="50" Suffix=" ms"/>
-                </c:SettingRow>
-                <c:SettingRow c:Cfg.I18n="group_title_expand_row" c:Cfg.Desc="group_title_expand_desc">
-                    <ToggleButton c:Cfg.Key="EntryGroupTitleExpand" Style="{DynamicResource Switch}" IsChecked="False"/>
-                </c:SettingRow>
-                <c:SettingRow c:Cfg.I18n="entry_desktop_icon_row" c:Cfg.Desc="entry_desktop_icon_desc">
-                    <ToggleButton c:Cfg.Key="DesktopHistoryIcon" Style="{DynamicResource Switch}" IsChecked="False"/>
-                </c:SettingRow>
-                <Border Style="{DynamicResource Hint}"><TextBlock c:Cfg.I18n="hint_fav_features" Foreground="{DynamicResource HintTextBrush}"/></Border>
-            </StackPanel>
-        </HeaderedContentControl>
+        <StackPanel>
+            <HeaderedContentControl Header="收藏列表" c:Cfg.I18n="fav_list_title" Style="{DynamicResource Card}">
+                <StackPanel>
+                    <c:SettingRow c:Cfg.I18n="entry_hotkey">
+                        <StackPanel Orientation="Horizontal">
+                            <ToggleButton c:Cfg.Key="EntryHotkeyEnabled" Style="{DynamicResource Switch}" IsChecked="True" Margin="0,0,10,0"/>
+                            <Border Style="{DynamicResource KeyCapGroup}" c:Cfg.ShowIf="EntryHotkeyOn" c:Cfg.Action="hk:entry:reset">
+                                <StackPanel Orientation="Horizontal">
+                                    <Border Style="{DynamicResource KeyCap}"><TextBlock c:Cfg.Key="HkEntry:0" Text="Ctrl" HorizontalAlignment="Center"/></Border>
+                                    <Border Style="{DynamicResource KeyCap}"><TextBlock c:Cfg.Key="HkEntry:1" Text="Alt" HorizontalAlignment="Center"/></Border>
+                                    <Border Style="{DynamicResource KeyCap}"><TextBlock c:Cfg.Key="HkEntry:2" Text="E" HorizontalAlignment="Center"/></Border>
+                                    <Button Style="{DynamicResource KeyCapClear}" c:Cfg.Action="hk:entry:del"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </c:SettingRow>
+                    <c:SettingRow c:Cfg.I18n="entry_area" c:Cfg.Key="EntryRectInfo">
+                        <StackPanel Orientation="Horizontal">
+                            <Border x:Name="AreaColorSwatch" Width="24" Height="24" CornerRadius="3" Background="Transparent" BorderBrush="{DynamicResource InputLineBrush}" BorderThickness="1" Margin="0,0,10,0" Cursor="Hand" c:Cfg.Action="area:color"/>
+                            <Button c:Cfg.I18n="area_clear" c:Cfg.Action="area:clear" Margin="0,0,6,0"/>
+                            <Button c:Cfg.I18n="area_pick" c:Cfg.Action="area:pick" Style="{DynamicResource PrimaryButton}"/>
+                        </StackPanel>
+                    </c:SettingRow>
+                    <c:SettingRow c:Cfg.I18n="entry_delay_row" c:Cfg.Desc="entry_delay_desc" c:Cfg.ShowIf="EntryRectSet">
+                        <c:Stepper c:Cfg.Key="EntryRectDelayMs" Value="50" Min="0" Max="2000" Step="10" Suffix=" ms"/>
+                    </c:SettingRow>
+                    <Border Style="{DynamicResource Hint}"><TextBlock c:Cfg.I18n="hint_fav_features" Foreground="{DynamicResource HintTextBrush}"/></Border>
+                </StackPanel>
+            </HeaderedContentControl>
+        </StackPanel>
     </DataTemplate>
 
     <!-- ============ 高级与集成 ============ -->
@@ -134,6 +129,115 @@
                 <Border Style="{DynamicResource Hint}"><TextBlock c:Cfg.I18n="hint_integration" Foreground="{DynamicResource HintTextBrush}"/></Border>
                 <TextBlock Margin="14,4,14,2"><Hyperlink c:Cfg.I18n="hidden_features_obsidian_link" c:Cfg.Link="https://github.com/dlsdgj/hover-link-preview"/></TextBlock>
                 <TextBlock Margin="14,2,14,6"><Hyperlink c:Cfg.I18n="hidden_features_perch_link" c:Cfg.Link="https://github.com/dlsdgj/perch"/></TextBlock>
+
+                <!-- 中键快捷操作 -->
+                <Border Height="1" Background="{DynamicResource LineBrush}" Margin="14,10,14,2"/>
+                <TextBlock c:Cfg.I18n="group_mid_click" FontWeight="SemiBold" FontSize="13" Margin="14,8,14,4"/>
+                <Border Style="{DynamicResource Hint}"><TextBlock c:Cfg.I18n="mid_click_hint" Foreground="{DynamicResource HintTextBrush}"/></Border>
+                <Grid Margin="14,2,14,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/><ColumnDefinition Width="118"/><ColumnDefinition Width="118"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="1" c:Cfg.I18n="mid_click_col" FontSize="11" HorizontalAlignment="Center"/>
+                    <TextBlock Grid.Column="2" c:Cfg.I18n="mid_hold_col" FontSize="11" HorizontalAlignment="Center"/>
+                </Grid>
+                <c:SettingRow c:Cfg.I18n="mid_click_trigger">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ComboBox c:Cfg.Key="MidClickTriggerAction" Width="118" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                        <ComboBox c:Cfg.Key="MidHoldTriggerAction" Width="118" Margin="8,0,0,0" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow c:Cfg.I18n="mid_click_list_title">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ComboBox c:Cfg.Key="MidClickListTitleAction" Width="118" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                        <ComboBox c:Cfg.Key="MidHoldListTitleAction" Width="118" Margin="8,0,0,0" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow c:Cfg.I18n="mid_click_list_header">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ComboBox c:Cfg.Key="MidClickListHeaderAction" Width="118" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                        <ComboBox c:Cfg.Key="MidHoldListHeaderAction" Width="118" Margin="8,0,0,0" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow c:Cfg.I18n="mid_click_list_row">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ComboBox c:Cfg.Key="MidClickListRowAction" Width="118" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                        <ComboBox c:Cfg.Key="MidHoldListRowAction" Width="118" Margin="8,0,0,0" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow c:Cfg.I18n="mid_click_preview_title">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ComboBox c:Cfg.Key="MidClickPreviewTitleAction" Width="118" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                        <ComboBox c:Cfg.Key="MidHoldPreviewTitleAction" Width="118" Margin="8,0,0,0" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow c:Cfg.I18n="mid_click_preview_area">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ComboBox c:Cfg.Key="MidClickPreviewAreaAction" Width="118" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                        <ComboBox c:Cfg.Key="MidHoldPreviewAreaAction" Width="118" Margin="8,0,0,0" SelectedIndex="0">
+                            <ComboBoxItem c:Cfg.I18n="mid_act_none"/><ComboBoxItem c:Cfg.I18n="mid_act_rename"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_delete"/><ComboBoxItem c:Cfg.I18n="mid_act_settings"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_restart"/><ComboBoxItem c:Cfg.I18n="mid_act_close"/>
+                            <ComboBoxItem c:Cfg.I18n="mid_act_theme"/><ComboBoxItem c:Cfg.I18n="mid_act_pin_card"/><ComboBoxItem c:Cfg.I18n="mid_act_set_bg"/><ComboBoxItem c:Cfg.I18n="mid_act_multisel"/>
+                        </ComboBox>
+                    </StackPanel>
+                </c:SettingRow>
+                <c:SettingRow c:Cfg.I18n="mid_hold_delay"><c:Stepper c:Cfg.Key="MidHoldDelayMs" Value="450" Min="200" Max="1500" Step="50"/></c:SettingRow>
 
                 <!-- 托盘管理（原独立页面并入本卡片） -->
                 <Border Height="1" Background="{DynamicResource LineBrush}" Margin="14,10,14,2"/>
@@ -186,32 +290,103 @@
 
     <!-- ============ 关于 ============ -->
     <DataTemplate x:Key="AboutPage">
-        <HeaderedContentControl Header="关于" c:Cfg.I18n="group_about" Style="{DynamicResource Card}">
-            <StackPanel Margin="14,6,14,10">
-                <Grid>
+        <StackPanel>
+            <!-- 应用信息 -->
+            <HeaderedContentControl Header="HoverExplorer" Style="{DynamicResource Card}">
+                <Grid Margin="14,6,14,10">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
                     </Grid.ColumnDefinitions>
-                    <Border x:Name="QrBox" Width="140" Height="140" CornerRadius="6" Background="{DynamicResource ChipBrush}" Margin="0,0,20,0"/>
-                    <StackPanel Grid.Column="1" VerticalAlignment="Top">
-                        <TextBlock Margin="0,0,0,10"><Hyperlink c:Cfg.I18n="donate" c:Cfg.Link="wechat"/></TextBlock>
-                        <TextBlock Margin="0,0,0,10"><Hyperlink c:Cfg.Link="https://github.com/dlsdgj/HoverExplorer/releases">GitHub Releases</Hyperlink></TextBlock>
-                        <TextBlock><Hyperlink c:Cfg.Link="https://pan.baidu.com/s/12rp6LTe7Y8oSErvP8wTLgA?pwd=hbf8">百度网盘 (pwd: hbf8)</Hyperlink></TextBlock>
-                        <TextBlock c:Cfg.Key="VersionText" Style="{DynamicResource Desc}" HorizontalAlignment="Right" Margin="0,50,10,0"/>
+                    <Border Width="52" Height="52" CornerRadius="10" Background="{DynamicResource AccentBrush}"
+                            VerticalAlignment="Top" Margin="0,2,16,0">
+                        <TextBlock Text="HE" Foreground="White" FontSize="18" FontWeight="Bold"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <StackPanel Grid.Column="1">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="HoverExplorer" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <TextBlock c:Cfg.Key="VersionText" Style="{DynamicResource Desc}"
+                                       Margin="10,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <TextBlock c:Cfg.I18n="about_tagline" Style="{DynamicResource Desc}" Margin="0,4,0,0"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <TextBlock c:Cfg.I18n="author_label" Style="{DynamicResource Desc}" Margin="0,0,0,0"
+                                       VerticalAlignment="Center"/>
+                            <TextBlock VerticalAlignment="Center">
+                                <Hyperlink c:Cfg.Link="https://github.com/dlsdgj">dlsdgj</Hyperlink>
+                            </TextBlock>
+                        </StackPanel>
                     </StackPanel>
                 </Grid>
+            </HeaderedContentControl>
 
-                <TextBlock c:Cfg.I18n="mp3_slow_title" FontWeight="SemiBold" Margin="0,16,0,4"/>
-                <TextBlock Style="{DynamicResource Desc}" c:Cfg.I18n="mp3_slow_body" TextWrapping="Wrap"/>
-                <TextBlock Margin="0,12,0,0"><Hyperlink c:Cfg.I18n="mp3_fixer_open" c:Cfg.Link="mp3fixer"/></TextBlock>
+            <!-- 链接与反馈 -->
+            <HeaderedContentControl c:Cfg.I18n="about_card_links" Style="{DynamicResource Card}">
+                <StackPanel Margin="14,2,14,8">
+                    <TextBlock Margin="0,6,0,0"><Hyperlink c:Cfg.Link="https://github.com/dlsdgj/HoverExplorer/releases">GitHub Releases</Hyperlink></TextBlock>
+                    <TextBlock c:Cfg.I18n="about_releases_desc" Style="{DynamicResource Desc}"/>
 
-                <TextBlock c:Cfg.I18n="ffmpeg_dl_title" FontWeight="SemiBold" Margin="0,16,0,4"/>
-                <TextBlock Style="{DynamicResource Desc}" c:Cfg.I18n="ffmpeg_dl_body" TextWrapping="Wrap"/>
-                <TextBlock Margin="0,12,0,0"><Hyperlink c:Cfg.I18n="ffmpeg_download" c:Cfg.Link="ffmpeg:download"/></TextBlock>
+                    <TextBlock Margin="0,10,0,0"><Hyperlink c:Cfg.Link="https://github.com/dlsdgj/HoverExplorer">GitHub</Hyperlink></TextBlock>
+                    <TextBlock c:Cfg.I18n="about_repo_desc" Style="{DynamicResource Desc}"/>
 
-                <TextBlock c:Cfg.I18n="wd_notice_title" FontWeight="SemiBold" Margin="0,16,0,4"/>
-                <TextBlock Style="{DynamicResource Desc}" c:Cfg.I18n="wd_notice_body" TextWrapping="Wrap"/>
-            </StackPanel>
-        </HeaderedContentControl>
+                    <TextBlock Margin="0,10,0,0"><Hyperlink c:Cfg.I18n="about_issues" c:Cfg.Link="https://github.com/dlsdgj/HoverExplorer/issues"/></TextBlock>
+                    <TextBlock c:Cfg.I18n="about_issues_desc" Style="{DynamicResource Desc}"/>
+
+                    <TextBlock Margin="0,10,0,0"><Hyperlink c:Cfg.I18n="about_netdisk" c:Cfg.Link="https://pan.baidu.com/s/12rp6LTe7Y8oSErvP8wTLgA?pwd=hbf8"/></TextBlock>
+                    <TextBlock c:Cfg.I18n="about_netdisk_desc" Style="{DynamicResource Desc}"/>
+                </StackPanel>
+            </HeaderedContentControl>
+
+            <!-- 贡献者 -->
+            <HeaderedContentControl c:Cfg.I18n="about_card_contributors" Style="{DynamicResource Card}">
+                <StackPanel Margin="14,2,14,8">
+                    <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                        <TextBlock VerticalAlignment="Center"><Hyperlink c:Cfg.Link="https://b23.tv/hVdEGrA">@成熟的剪辑猿</Hyperlink></TextBlock>
+                        <TextBlock Text="·" Margin="8,0" Style="{DynamicResource Desc}" VerticalAlignment="Center"/>
+                        <TextBlock VerticalAlignment="Center"><Hyperlink c:Cfg.Link="https://github.com/akahoz94">GitHub</Hyperlink></TextBlock>
+                    </StackPanel>
+                    <TextBlock c:Cfg.I18n="about_contributor_role" Style="{DynamicResource Desc}" Margin="0,4,0,0"/>
+                    <TextBlock Margin="0,6,0,0">
+                        <Hyperlink c:Cfg.I18n="about_contributor_prs" c:Cfg.Link="https://github.com/dlsdgj/HoverExplorer/pulls?q=is%3Apr+author%3Aakahoz94"/>
+                    </TextBlock>
+                </StackPanel>
+            </HeaderedContentControl>
+
+            <!-- 支持开发 -->
+            <HeaderedContentControl c:Cfg.I18n="about_card_donate" Style="{DynamicResource Card}">
+                <Grid Margin="14,6,14,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="QrBox" Width="140" Height="140" CornerRadius="6" Background="{DynamicResource ChipBrush}" Margin="0,0,20,0"/>
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock c:Cfg.I18n="about_donate_desc" Style="{DynamicResource Desc}" Margin="0,0,0,10"/>
+                        <TextBlock><Hyperlink c:Cfg.I18n="donate" c:Cfg.Link="wechat"/></TextBlock>
+                    </StackPanel>
+                </Grid>
+            </HeaderedContentControl>
+
+            <!-- 说明与常见问题 -->
+            <HeaderedContentControl c:Cfg.I18n="about_card_notes" Style="{DynamicResource Card}">
+                <StackPanel Margin="14,2,14,10">
+                    <TextBlock c:Cfg.I18n="mp3_slow_title" FontWeight="SemiBold" Margin="0,8,0,4"/>
+                    <TextBlock Style="{DynamicResource Desc}" c:Cfg.I18n="mp3_slow_body"/>
+                    <TextBlock Margin="0,8,0,0"><Hyperlink c:Cfg.I18n="mp3_fixer_open" c:Cfg.Link="mp3fixer"/></TextBlock>
+
+                    <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,12,0,0"/>
+
+                    <TextBlock c:Cfg.I18n="ffmpeg_dl_title" FontWeight="SemiBold" Margin="0,12,0,4"/>
+                    <TextBlock Style="{DynamicResource Desc}" c:Cfg.I18n="ffmpeg_dl_body"/>
+                    <TextBlock Margin="0,8,0,0"><Hyperlink c:Cfg.I18n="ffmpeg_download" c:Cfg.Link="ffmpeg:download"/></TextBlock>
+
+                    <Border Height="1" Background="{DynamicResource LineBrush}" Margin="0,12,0,0"/>
+
+                    <TextBlock c:Cfg.I18n="wd_notice_title" FontWeight="SemiBold" Margin="0,12,0,4"/>
+                    <TextBlock Style="{DynamicResource Desc}" c:Cfg.I18n="wd_notice_body"/>
+                </StackPanel>
+            </HeaderedContentControl>
+        </StackPanel>
     </DataTemplate>
 </ResourceDictionary>

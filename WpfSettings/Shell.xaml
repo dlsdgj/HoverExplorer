@@ -33,7 +33,7 @@
                 <StackPanel x:Name="NavPanel" Margin="0,12,0,0">
                     <RadioButton Content="悬停预览" c:Cfg.I18n="nav_hover_preview" Tag="HoverPreviewPage" Style="{DynamicResource NavItem}" IsChecked="True"/>
                     <RadioButton Content="桌面卡片" c:Cfg.I18n="group_card" Tag="CardPage" Style="{DynamicResource NavItem}"/>
-                    <RadioButton Content="历史•收藏" c:Cfg.I18n="group_entry" Tag="HistoryPage" Style="{DynamicResource NavItem}"/>
+                    <RadioButton Content="收藏" c:Cfg.I18n="group_entry" Tag="HistoryPage" Style="{DynamicResource NavItem}"/>
                     <RadioButton Content="高级与集成" c:Cfg.I18n="group_advanced" Tag="AdvancedPage" Style="{DynamicResource NavItem}"/>
                     <RadioButton Content="关于" c:Cfg.I18n="group_about" Tag="AboutPage" Style="{DynamicResource NavItem}"/>
                 </StackPanel>

@@ -115,6 +115,16 @@ namespace HoverExplorer
         // 用法：窗体 WndProc 最前面 if (Win11.WndNcBorder(Handle, ref m)) return;
         public static int FramePad { get { return Config.WindowCorners == 1 ? 3 : 0; } }
 
+        // 全屏无边框：全屏态的窗口跳过 NC 内缩与描边（这是圆角模式加的边框）
+        private static readonly System.Collections.Generic.HashSet<IntPtr> _ncSuppressed
+            = new System.Collections.Generic.HashSet<IntPtr>();
+
+        public static void SuppressNcBorder(IntPtr h, bool on)
+        {
+            if (h == IntPtr.Zero) return;
+            if (on) _ncSuppressed.Add(h); else _ncSuppressed.Remove(h);
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct NcRect { public int L, T, R, B; }
 
@@ -143,6 +153,7 @@ namespace HoverExplorer
         public static bool WndNcBorder(IntPtr h, ref Message m, Func<Color> border, Func<Color> topBorder)
         {
             if (Config.WindowCorners != 1 || h == IntPtr.Zero) return false;
+            if (_ncSuppressed.Contains(h)) return false;   // 全屏态：客户区不内缩、不画描边
             if (m.Msg == 0x83 && m.WParam != IntPtr.Zero)   // WM_NCCALCSIZE(wParam=TRUE)：客户区内缩
             {
                 DefWindowProc(h, m.Msg, m.WParam, m.LParam);

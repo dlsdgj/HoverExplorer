@@ -12,8 +12,6 @@
 
 ![文件列表面板](images/hover_list.png)
 
-**音频文件换封面** 支持从浏览器直接拖拽图片到音频预览窗口来设置封面.
-
 
 ![浏览器悬停演示](images/github_hover.gif)
 
@@ -45,7 +43,7 @@
 - **快捷键切换 / Hotkey toggle**: 全局快捷键启用/禁用悬停（默认 `Ctrl+Alt+Q`，可自定义） — Global hotkey to enable/disable hover (default `Ctrl+Alt+Q`, customizable)
 - **悬停延时可调 / Adjustable hover delay**: 自定义触发延时，文件夹和文件统一生效 — Custom trigger delay, applies to folders and files
 - **深浅主题 / Light/Dark theme**: 深色/浅色/跟随系统三选一；跟随系统时 Windows 切换深浅色（含 PowerToys 等自动切换）面板即时跟上 — Dark/light/follow-system; in follow-system mode panels switch instantly when Windows (incl. PowerToys schedulers) flips its app theme
-- **卡片配色（逐张独立）/ Per-card color scheme**: 11 套标签带方案；滚轮切换该卡片配色，实时高亮，~1s 消失 — 11 label-band schemes; scroll to cycle per-card, live highlight, ~1s fade
+- **卡片配色（逐张独立）/ Per-card color scheme**: 每张卡片独立配色，滚轮在卡片上切换该卡片方案，实时高亮，~1s 消失；出厂 9 套（默认 + 8 套预设），可在设置中自建/删除/导入导出 — Each card has its own scheme; scroll on a card to cycle its scheme with a live highlight that fades after ~1s; 9 built-in schemes (default + 8 presets), with save/delete/import/export in settings
 - **拖拽弹簧式文件夹 / Drag-spring folders**: 拖文件悬停任意文件夹即弹内容，子文件夹逐层展开导航，松手放入 — Drag file over any folder to pop contents; navigate subfolders; drop at target level
 - **暂停触控区 / Pause zone**: 框选屏幕区域，驻留可调时长切换启用/暂停（与收藏·历史触发区域的延时相互独立），与快捷键等效 — Screen region; dwell for an adjustable time to toggle pause (independent of the favorites/history trigger delay), equivalent to hotkey
 - **MP3 秒开秒停 / MP3 instant play**: MCI 毫秒级打开，VBR 按 Xing 头校正时长；识别假 MP3 并超时保护 — MCI millisecond open; VBR corrected by Xing header; fake MP3 detection with timeout
@@ -85,16 +83,35 @@
 - **预览窗配色跟随列表 / Preview matches list palette**: 预览窗底色、文字、悬停、强调与分隔线全部取自列表配色（含滚动条深浅），两个界面上同一套视觉 — Preview chrome uses the list palette (background, text, hover, accent, separators, scrollbar tone), so both surfaces share one look
 - **预览窗细节统一 / Unified preview chrome**: 文本/图片内容留白、操作栏与信息栏细分隔线、标题 13px 半粗 + 规格 11px 次要色、图片 6% 棋盘格底与右下角淡色手柄 — Content padding, hairline separators, 13px semibold title + 11px muted meta, 6% checkerboard behind images and a faint corner grip
 - **资源占用显示 / Resource usage readout**: 可选在列表标题右侧紧凑显示 `2.4% · 112M`（CPU 全核占比 + 私有工作集，与任务管理器同口径），约 1 秒刷新，默认关闭 — Optional compact `2.4% · 112M` at the right of the list title (CPU share of all cores + private working set, same as Task Manager), refreshed about once per second; off by default
-- **识别场景可扩展 / Extensible hover scenes**: 悬停检测拆成可插拔场景（桌面/文件对话框/TC/资源管理器/Perch/通用 UIA 列表），设置里单独开关，附实时「场景诊断」显示窗口类、进程、UIA 元素与最近命中 — Hover detection is now a pluggable provider list (desktop, file dialogs, TC, Explorer, Perch, generic UIA), each with its own switch plus a live "scene diagnostics" page
+- **识别场景可扩展 / Extensible hover scenes**: 悬停检测拆成可插拔场景（桌面 / 文件对话框 / Total Commander / 资源管理器 / Perch）；桌面场景常驻，文件对话框默认开启，资源管理器与 Perch 可在设置中开关（TC 暂停开发、保留开关）；新增场景只需实现 `IHoverSource` 并注册 — Hover detection is a pluggable provider list (desktop, file dialogs, Total Commander, Explorer, Perch); desktop is always on, file dialogs are on by default, Explorer and Perch have switches in settings (TC is paused, switch kept); new scenes only implement `IHoverSource`
 - **文件对话框悬停 / File dialog hover**: 在打开/另存为对话框中悬停文件即可预览、悬停文件夹即可展开列表；UIA 只认列表项，不干扰输入框与按钮 — Hover files in Open/Save dialogs to preview, folders to expand; only list items respond
 - **文件对话框选入 / Pick into file dialog**: 对话框场景下 HE 列表/历史·收藏中单击文件或文件夹即填入对话框文件名框（不提交），历史·收藏面板带醒目提示标题；首次打开对话框即可识别 — In dialog scene, clicking files/folders in HE lists fills the dialog's filename box (not submitted); history panel shows a prominent hint, recognized from first open
-- **桌面"历史"虚拟文件夹（施工中）/ Desktop "History" virtual folder (WIP)**: 设置中开启后，桌面图标区空位出现"历史"文件夹，悬停/点击弹出仅含历史项目的面板；可拖动记住位置 — Enable in settings to place a "History" folder among desktop icons; hover/click opens a history-only panel; draggable with position memory
 - **高 DPI 适配 / High-DPI support**: PerMonitorV2 感知，逻辑像素与物理像素换算统一，200% 缩放下字体与布局不重复放大 — PerMonitorV2 aware with unified logical/physical pixel conversion; no double-scaling at 200%
-- **通用 UIA 文件列表 / Generic UIA lists**: 实验性兜底，尝试识别 Everything、OneCommander 等未适配程序的列表项并预览，默认关闭 — Experimental fallback for unadapted apps such as Everything and OneCommander; off by default
 - **文本颜色色块 / Color swatches**: 文本预览里的 `#RRGGBB`、`rgb()/rgba()` 直接在原取值旁内联渲染色块（不再是顶部独立色块条） — Hex and rgb()/rgba() values in text previews render a swatch inline right next to the original token (no separate strip at the top)
 - **列表预览触发带 / Right-side trigger band**: 文件列表右侧固定一条可调宽度的预览触发带，带左侧有与「名称靠右」分栏线同款的 1px 分隔线；拖动分隔线调整宽度，触发带失效时整行触发；名称靠左时行内操作按钮排在分隔线左侧 — Each list row has a fixed preview-trigger band on the right with a draggable 1px divider matching the swap-layout splitter; drag it to resize (0 = whole row), and row action buttons stay left of the divider when names are left-aligned
 - **文字卡片 / Text cards**: 剪贴板文字卡片徽章显示 `TEXT`；卡片关闭时固定中的预览窗保留；预览窗「固定为卡片」按文本类型重建卡片 — Text cards show a `TEXT` badge; a pinned preview survives closing the card; "pin to card" re-creates a text card
 - **列表与预览修复 / List & preview fixes**: exe/ico/lnk 等按完整路径缓存图标（不再整类共用一个图标）、行内按钮上下移动不再残留悬停高亮、ffmpeg 兜底视频音轨从当前位置起播（不再重复/静音） — Per-file icon caching for exe/ico/lnk, no stale row hover when moving over action buttons, ffmpeg-fallback audio starts at the current position (no double or missing sound)
+- **逐文件夹排序与图标预览 / Per-folder sort & icon preview**: 在全局默认排序基础上，仅对改成不同排序的文件夹单独记忆；表头 `▦` 切换图标预览模式（图片显示缩略图，方便找图），该模式与排序彼此独立、按文件夹单独记忆；图标模式下的预览/展开触发区与设置面板「触发区域 · 大图标视图」完全一致 — On top of the global default sort, only folders with a different sort remember their own order; the header `▦` toggles icon preview mode (image thumbnails for quick visual search), remembered per folder independently of sort; icon-mode hover trigger zone matches the settings panel's icon-view trigger area
+- **空格预览 / Space preview**: 在设置「预览选项」开启后，在资源管理器/桌面按 `Space` 开关键盘当前选中文件的预览（QuickLook 语义），预览中 `←`/`→` 切换上一个/下一个，再按 `Space` 关闭；与悬停预览并存，只在资源管理器/桌面且非输入态时拦截空格，按住空格有 300ms 重复死区 — Enable under Settings → Preview options: `Space` toggles the preview of the keyboard-selected file in Explorer/desktop (QuickLook semantics), `←`/`→` switch to the previous/next file, `Space` again closes; coexists with hover preview, only intercepted in Explorer/desktop and never while typing, with a 300ms hold-key dead zone
+- **筛选架 / Selection tray**: 预览文件时按 `M` 或点预览控制条上的 `＋` 把当前文件加入/移出屏幕右上角的筛选架（`✓` 表示已加入）；卡片左键预览、右键移除、可直接拖出到其他程序（OLE FileDrop），支持一键复制全部到文件夹、清空；会话级不持久化，架子空了自动收起 — Press `M` or click `＋` on the preview control bar while previewing to add/remove the current file from the top-right selection tray (`✓` = added); click a card to preview, right-click to remove, drag out to other apps (OLE FileDrop); copy all to a folder or clear; session-only and collapses when empty
+- **多选与区间选择 / Multi-select & range fill**: `Ctrl+单击` 逐项多选、`Shift+单击` 区间选择，点击行首序号区或配置的「进入多选」动作也可进入多选；已选首尾间夹着未选行时顶栏出现「区间选择」一键补齐；选中后支持 `Ctrl+A` 全选、`Esc` 取消、批量删除（可 `Ctrl+Z` 撤销）、`复制路径(N)`、拖到文件夹或收藏分组、「设为列表背景」等 — Ctrl+click toggles items, Shift+click selects a range, the row-number gutter or a configured "enter multi-select" action also enters multi-select; a "Range fill" button appears when unselected rows sit between the first and last selected; selected items support Ctrl+A, Esc, batch delete with Ctrl+Z undo, "Copy path (N)", dragging to folders or favorite groups, "Set as list background", etc.
+- **批量重命名 / Batch rename**: 选中 2 项以上时顶栏出现「批量重命名」（或按 `F2`）；编辑器提供「查找替换」（可选正则/区分大小写，替换为空即删字）、「前后缀/删字」、「模板」（`{name}` `{n}` `{date}` `{size}`，序号可设起始/位数/步长，默认 1/3/1）；可拖拽框选名称、`Ctrl+单击` 多光标、`Del` 删除、`Ctrl+Z` 撤销；冲突/非法名实时标红并阻止应用，`Enter` 应用、`Esc` 取消，整批可 `Ctrl+Z` 撤销 — With 2+ items selected the header shows "Batch rename" (or press `F2`); the editor offers Find/Replace (regex & case options, empty replacement deletes), Prefix/Suffix/Cut, and Template (`{name}` `{n}` `{date}` `{size}`, numbering start/digits/step default 1/3/1); drag box-select, Ctrl+click multi-caret, Del, Ctrl+Z undo; conflicts/invalid names are highlighted and block applying, Enter applies and Esc cancels, and the whole batch can be undone with Ctrl+Z
+- **幻灯片浏览 / Slideshow**: 选中含图片的文件夹（可多个）时顶栏出现「幻灯片浏览」；按间隔自动轮播，控制条可上一张/下一张/暂停并调整间隔（100ms–60s），`F11` 或中键点最大化按钮全屏，`Esc` 逐级退出（全屏 → 关闭预览） — Select folder(s) containing images and the header shows "Slideshow"; auto-plays at an adjustable interval (100ms–60s) with prev/next/pause controls, F11 or middle-click maximize toggles fullscreen, Esc exits step by step
+- **Ctrl+拖出文件 / Ctrl-drag out**: 预览窗控制条按住 `Ctrl` 拖动头部，直接把当前文件拖出（OLE FileDrop），可丢进资源管理器、达芬奇、聊天窗口等 — Ctrl-drag the preview header to drag the current file out (OLE FileDrop) into Explorer, DaVinci, chat windows, etc.
+- **视频预览延时 / Video preview delay**: 视频悬停预览默认比全局延时多等 0.8 秒触发（可调 0–5 秒或关闭），避免误触起播；开启边缘触发时不再额外延时 — Video hover previews wait an extra 0.8s by default (adjustable 0–5s or off) to avoid accidental playback; no extra delay when edge triggering is on
+- **预览边缘触发 / Edge trigger zone**: 预览触发位置可选关/左/右/双侧，触发区宽度 1–50%，只在条目边缘触发预览，中间区域留给改名/右键/拖拽 — Preview trigger zone can be off/left/right/both with 1–50% width, so previews fire only at item edges and the middle stays free for rename/right-click/drag
+- **大图标视图触发位置 / Icon view trigger zone**: 大/中图标视图下可选图标的左/右/上/整格区域触发，宽度 0=自动（上方取居中正方形、左右取图标区的 1/4） — In medium/large icon views choose left/right/top/whole tile trigger area; width 0 = auto (centered square for top, quarter of icon area for sides)
+- **触发区域可视化编辑 / Visual trigger zone editor**: 设置里直观拖拽触发边界线/矩形（列表视图两条边界线、图标视图四框，框内可平移），双击复位、方向键微调；数值可按百分比或像素，全 0 = 整条目触发 — Drag trigger boundary lines/rectangles in settings (two lines in list view, a rectangle in icon view, pannable inside), double-click to reset, arrow keys to nudge; values in % or px, all zero = whole item
+- **快捷操作（中键 / 左键长按）/ Quick actions (middle-click / long-press)**: 触发区域、列表标题、列表标题栏、列表行、预览窗标题、预览区域各可绑定中键点击与左键长按动作：重命名、删除到回收站、打开设置、重启、退出、切换深浅主题、固定为桌面卡片、设为列表背景、进入多选；长按判定时长 200–1500ms 可调 — Trigger area, list title, list header, list row, preview title and preview area can each bind middle-click and left long-press to rename/delete/settings/restart/exit/theme/pin card/set list background/enter multi-select; hold delay 200–1500ms
+- **视频预览按键 / Video preview keys**: 视频预览打开且资源管理器/桌面为前台时，`P`/`J`/`L`/`N`/`[`/`]`/`X` 默认执行播放暂停、快退 5 秒、快进 5 秒、静音、倍速−、倍速+、关闭预览，各键动作可在设置中重映射 — With a video preview open and Explorer/desktop focused, P/J/L/N/[/]/X act as play·pause, rewind 5s, forward 5s, mute, speed−, speed+, close; each key is remappable in settings
+- **视频结束后动作 / Video end action**: 设置「视频结束后」可选 暂停 / 循环播放 / 下一文件 / 上一文件（默认循环播放）；系统解码与 ffmpeg 兜底通道均生效，下一/上一文件按同目录可预览文件顺序切换 — Settings "When video ends" offers Pause / Loop / Next file / Previous file (default Loop); works for both the native decoder and the ffmpeg fallback, with next/previous following the folder's previewable file order
+- **音频封面 / Audio cover art**: 封面按「替换封面 → 内嵌封面 → 同目录 cover/folder/front → 默认图」加载；把图片/剪贴板位图/网页图片拖到封面区即可替换（按文件哈希存于 `audio_covers`，并尝试写回音频元数据）；悬停封面右下角按钮可按文件名搜索封面图（中文百度、其他语言 Google，右键切换引擎） — Covers resolve in order override → embedded → folder cover/folder/front → default; drop an image, bitmap or web image onto the cover to replace it (stored under `audio_covers`, also written back to tags when possible); the corner button searches by filename (Baidu for Chinese, Google otherwise, right-click to switch)
+- **音频可视化 / Audio visualizer**: 设置三选一 无 / 波形 / 频谱，波形需全量解码较占 CPU，频谱更轻 — Choose None / Waveform / Spectrum in settings; waveform decodes fully (heavier CPU), spectrum is lighter
+- **自定义列表背景 / Custom list background**: 设置「自定义颜色」可为文件列表设置背景图片或图片文件夹，模糊度 0–40、遮罩浓度 0–255 滑块保证文字可读，支持定时换图（0=关闭，仅文件夹模式）与每次打开列表换图；文件夹多图时在列表标题栏 `Ctrl+滚轮` 手动换图；选中单张图片时顶栏出现「设为列表背景」 — Settings "Custom colors" lets you pick a background image or folder of images for the file list, with blur 0–40 and veil opacity 0–255 sliders for legibility, timed switching (0 = off, folder mode only) and switch-on-open; Ctrl+wheel on the list title cycles images of a folder; a single selected image shows "Set as list background" in the header
+- **收藏列表视图与分组 / Favorites views & groups**: 每个分组可切换列表/图标/极简视图（极简仅显示图标），图标大小 48–180（`Ctrl+滚轮` 调整）；文件夹可「作为分组显示」并设置分组显示数量（1–200，默认 10）；支持拖拽排序、拖文件/文件夹进分组、Ctrl/Shift 多选；收藏列表可设快捷键（默认 `Ctrl+Alt+E`）与触发区域（色块可换色） — Each favorite group switches between list/icon/minimal view (minimal = icons only), icon size 48–180 (Ctrl+wheel); folders can be shown as a group with a display count (1–200, default 10); drag to reorder, drag files/folders into groups, Ctrl/Shift multi-select; favorites list supports a hotkey (default Ctrl+Alt+E) and a trigger area with cycleable color
+- **图标模式增强 / Icon mode extras**: 表头 `Aa` 切换图标模式下文件名称显示/隐藏（全局记忆）；视频封面左上角显示时长角标（MP4/MOV 优先读取系统媒体时长，失败时回退估算） — Header `Aa` toggles file names in icon mode (remembered globally); video thumbnails show a duration badge at the top-left (system media duration for MP4/MOV with an estimation fallback)
+- **悬停检测增强 / Hover detection refinements**: 图标/缩略图视图的格子间隙 8px 容差命中；UIA 命中点 250ms 缓存；按 desktop.ini 解析本地化显示名；目标保持稳定才提交触发 — 8px tolerance across tile gaps in icon/thumbnail views, 250ms UIA point cache, localized display names from desktop.ini, trigger committed only when the target is stable
+- 
 
 ## 使用 / Usage
 
@@ -104,7 +121,7 @@ Run `HoverExplorer.exe` directly; the app resides in the system tray.
 
 右键托盘图标（或列表面板空白处）可 / Right-click tray icon (or panel blank area) to:
 - 切换语言 / 主题 — Switch language / theme
-- 开关资源管理器悬停 / 文件预览 / 按钮提示 / 调试日志 / 系统提示 / 开机自启 / 隐藏托盘图标 — Toggle Explorer hover / file preview / button tooltips / debug log / system tooltip / autostart / hide tray
+- 开关资源管理器悬停 / 文件预览 / 按钮提示 / 调试日志 / 系统提示 / 开机自启 / 隐藏托盘图标（各项均可在设置「托盘管理」中逐项控制显示与启用） — Toggle Explorer hover / file preview / button tooltips / debug log / system tooltip / autostart / hide tray (each entry's visibility and enablement is configurable under Settings → Tray management)
 - **设置** → 自定义快捷键、悬停触发延时、关闭延迟（改动即生效） — **Settings** → hotkey, hover delay, close delay (live)
 - 退出 — Exit
 
@@ -124,9 +141,21 @@ Search: click panel to activate, then `Ctrl+F` to show search box (hidden by def
 
 Keyboard: with the pointer on a list panel, `↑`/`↓` select a row, `→` previews it (a subfolder opens the next level), `←` closes the preview and returns to the list; `←`/`→` inside an active preview switch files, `PageUp`/`PageDown` paginate, `Esc` leaves keyboard mode.
 
-设置面板底部提供 GitHub Releases 与百度网盘下载链接。
+空格预览：先在 **设置 → 预览选项** 开启「空格预览」。在资源管理器/桌面选中文件后按 `Space` 弹出预览，再按 `Space` 关闭；预览窗打开时 `←`/`→` 切换到上一个/下一个文件。
 
-Settings panel bottom has GitHub Releases and Baidu Netdisk download links.
+Space preview: enable it under **Settings → Preview options** first. In Explorer/desktop select a file and press `Space` to preview it, `Space` again to close; `←`/`→` switch to the previous/next file while the preview is open.
+
+筛选架：预览文件时按 `M`（或点预览控制条上的 `＋`）把当前文件加入/移出屏幕右上角的筛选架，`✓` 表示已在架中；在筛选架上左键卡片可预览、右键移除、拖出卡片可把文件拖到其他程序，底栏可一键复制全部到文件夹或清空。筛选架只在本次运行期间保留，清空后自动收起。
+
+Selection tray: while previewing a file, press `M` (or click `＋` on the preview control bar) to add/remove the current file from the tray at the top-right; `✓` marks files already in the tray. Left-click a card to preview it, right-click to remove it, drag a card out to drop the file into another app; the bottom bar copies everything to a folder or clears the tray. The tray lasts for the current session only and collapses when empty.
+
+多选与批量重命名：`Ctrl+单击` 或 `Shift+单击` 选择多项（也可点行首序号区进入多选）；选中 2 项以上时顶栏出现「批量重命名」，按 `F2` 或点它即可打开改名编辑器，支持查找替换、前后缀/删字与模板，`Enter` 应用、`Esc` 取消。
+
+Multi-select & batch rename: `Ctrl+click` or `Shift+click` to select multiple rows (the row-number gutter also enters multi-select). With 2+ rows selected, click "Batch rename" in the header (or press `F2`) to open the editor with Find/Replace, Prefix/Suffix/Cut and Template modes; `Enter` applies, `Esc` cancels.
+
+设置 → **关于** 页提供 GitHub Releases、GitHub 仓库、Issues 反馈与百度网盘下载链接，以及贡献者、打赏二维码和常见问题说明（MP3 修复工具、ffmpeg 下载、杀软误报等）。
+
+**Settings → About** has GitHub Releases, the GitHub repo, Issues and Baidu Netdisk download links, plus contributors, a donation QR code and notes (MP3 fixer, ffmpeg download, antivirus false positives, etc.).
 
 ### 可选依赖：ffmpeg / Optional dependency: ffmpeg
 
@@ -159,6 +188,14 @@ Set an explicit path under **Settings → Preview types → ffmpeg path** (leave
 默认 `Ctrl+Alt+Q`，功能为**切换悬停启用/禁用**。
 
 Default `Ctrl+Alt+Q` — **toggle hover enable/disable**.
+
+其他按键 / Other keys:
+- `Space` — 空格预览开关（需在设置「预览选项」中开启） — Toggle space preview (enable under Settings → Preview options)
+- `M` — 把当前预览的文件加入/移出筛选架 — Add/remove the previewed file to/from the selection tray
+- `P` / `J` / `L` / `N` / `[` / `]` / `X` — 视频预览：播放暂停 / 快退 5 秒 / 快进 5 秒 / 静音 / 倍速− / 倍速+ / 关闭（可在设置中重映射） — Video preview: play·pause / rewind 5s / forward 5s / mute / speed− / speed+ / close (remappable in settings)
+- `F2` — 选中 2 项以上时打开批量重命名 — Open batch rename with 2+ items selected
+- `F11` — 预览窗进入/退出全屏；`Esc` — 退出全屏 / 关闭预览 / 取消多选 — Preview fullscreen toggle; Esc exits fullscreen / closes the preview / clears multi-select
+- 收藏列表快捷键 — 默认 `Ctrl+Alt+E`，需在设置中启用 — Favorites list hotkey — `Ctrl+Alt+E` by default, enable in settings
 
 在托盘「设置」面板中可 / In tray **Settings**:
 - 勾选/取消「启用快捷键」 — Enable/disable hotkey
@@ -193,21 +230,29 @@ Build with .NET Framework 4.x `csc.exe`; settings XAML is embedded and loaded at
 | `RemoteReader.cs` | 桌面 ListView 远程读取 — Desktop ListView remote read |
 | `NativeMethods.cs` | Win32 API P/Invoke — Win32 API P/Invoke |
 | `Win11.cs` | DWM 毛玻璃/圆角/暗色标题区 — DWM blur/rounded corners/dark caption |
-| `SettingsForm.cs` | 设置面板（即改即生效） — Settings panel (live) |
+| `SettingsForm.cs` | 旧版 WinForms 设置面板（现以 WPF 设置窗为主） — Legacy WinForms settings panel (WPF shell is primary) |
 | `MediaPreview.cs` | 音视频播放、波形/频谱、SVG、自绘进度条 — Audio/video play, waveform/spectrum, SVG, progress |
 | `MediaDecoder.cs` | ffmpeg 定位/视频探测/帧流兜底播放器（系统解码器打不开时） — ffmpeg lookup, video probe, frame-stream fallback player |
 | `WaveDecoder.cs` | 音频全量波形：MF 解码 + 峰值/RMS — Full waveform: MF decode + peak/RMS |
 | `EntryListForm.cs` | 收藏·历史列表 — Favorites · History list |
+| `EntryListPrototype.cs` | 收藏·历史列表的分组/图标视图/工具栏（`EntryListForm` 的 partial） — Favorites group/icon views & toolbar (partial of `EntryListForm`) |
+| `CullTrayForm.cs` | 筛选架浮窗：收集标记文件、拖出/复制/清空 — Selection tray: marked files, drag-out/copy/clear |
+| `AudioArtwork.cs` | 音频封面加载、拖入替换、搜索封面 — Audio cover art loading, drop-to-replace, cover search |
+| `ColumnEditor.cs` / `ColumnBuffer.cs` | 批量重命名多列编辑器与文字宽度测量 — Batch rename column editor & text measurement |
+| `HoverSources.cs` | 悬停场景统一接口（`IHoverSource`） — Unified hover scene interface |
+| `DialogSupport.cs` | 打开/另存为对话框悬停与选入 — Open/Save dialog hover & pick |
+| `TcSupport.cs` / `PerchSupport.cs` | Total Commander / Perch（及 Obsidian 联动）悬停场景 — TC / Perch (Obsidian links) hover scenes |
 | `SlimScrollBar.cs` | 设置面板自绘细滚动条 — Settings self-drawn slim scrollbar |
 | `MciAudioSession.cs` / `IMediaSession.cs` | MP3 MCI 播放会话与统一接口 — MP3 MCI session & unified interface |
 | `Mp3Fixer.cs`（→ Mp3Fixer.exe） | 假 MP3 检测/批量转码工具 — Fake MP3 detect/batch transcode tool |
 | `Config.cs` | 配置持久化 + 主题配色 — Config persistence + theme |
 | `I18n.cs` | 7 语言国际化 — 7-language i18n |
 | `PinCardForm.cs` | 固定文件桌面浮动卡片 — Pinned file desktop card |
-| `CardPalette.cs` | 桌面卡片标签带配色（11 套） — Card label-band schemes (11) |
+| `CardPalette.cs` | 桌面卡片配色方案：默认 + 8 套出厂预设，支持自建/导入导出 — Card schemes: default + 8 presets, with custom save/import/export |
 | `PaletteListForm.cs` | 滚轮切换配色的速查列表 — Scroll color cycle quick list |
 | `ShellContextMenu.cs` | Windows 原生 shell 右键菜单 — Windows native shell context menu |
 | `WpfSettingsWindow.cs` / `WpfSettingsBinding.cs` / `WpfControls.cs` | WPF 设置窗外壳、配置双向绑定与自绘控件 — WPF settings shell, config binding, custom controls |
+| `WpfTriggerZoneEditor.cs` | 触发区域可视化编辑器（百分比/像素单位） — Visual trigger zone editor (% / px units) |
 | `WpfSettings/*.xaml` | 设置窗页面 / 样式 / 深浅主题，作为嵌入资源运行时加载 — Settings pages, styles and themes, runtime-loaded XAML resources |
 | `GeneratorLinks.cs` | 配色生成器本地 HTML / 在线链接入口 — Palette generator local HTML / online links |
 | `build.ps1` | 一键编译脚本（自动解析 GAC 引用、嵌入 XAML 资源与图标） — One-click build script (auto GAC refs, embedded XAML and icon) |

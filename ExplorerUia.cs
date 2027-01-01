@@ -315,8 +315,10 @@ namespace HoverExplorer
         private static bool HasNameHeader(IntPtr explorerHwnd, double minItemY)
         {
             if (!TryGetWindowRect(explorerHwnd)) return false;
+            // 列头缓存 TTL 放宽到 60s：FindNameHeader 三级兜底实测最贵 700-1100ms，
+            // 10s 一轮的周期性冻结直接造成悬停卡顿；宽度变化（列布局改动）仍会立即失效重建
             if (explorerHwnd == _cachedHeaderHwnd && !double.IsNaN(_hdrLeftOff)
-                && (DateTime.UtcNow - _headerCacheTime).TotalSeconds < 10
+                && (DateTime.UtcNow - _headerCacheTime).TotalSeconds < 60
                 && !double.IsNaN(_hdrWinW) && Math.Abs(_curWinW - _hdrWinW) < 2)
             {
                 _cachedHeaderLeft = _curWinX + _hdrLeftOff;
@@ -386,7 +388,80 @@ namespace HoverExplorer
             return false;
         }
 
-        public static string DetectHoverItemCore(int mx, int my, IntPtr explorerHwnd, out Rectangle rect)
+        // ---- 可见条目快照：跨进程 UIA FindAll 一次 130-1100ms，指针移动/悬停在空白上时
+        // 每 tick 重跑 FindAll 正是"轨迹卡顿"的根源。TTL 内复用快照（名称+矩形+元素）
+        // 做近邻命中，微秒级；过期才重建。指针移动 500ms / 指针静止 1500ms——静止时视图
+        // 变化极少，省掉 toolbar/空白上周期性的整秒冻结。切目录/换窗口由 dir 键自然失效 ----
+        internal class UiItemSnap
+        {
+            public string Name;
+            public Rect Full;
+            public AutomationElement El;
+        }
+        private static IntPtr _snapHwnd;
+        private static string _snapDir = "";
+        private static DateTime _snapAt = DateTime.MinValue;
+        private static List<UiItemSnap> _snapItems;
+
+        internal static void InvalidateItemSnapshot()
+        {
+            _snapItems = null;
+            _snapHwnd = IntPtr.Zero;
+            _snapDir = "";
+            _snapAt = DateTime.MinValue;
+        }
+
+        private static List<UiItemSnap> EnsureItemSnapshot(IntPtr explorerHwnd, string dirKey, bool pointerStationary)
+        {
+            double ttl = pointerStationary ? 1500 : 500;
+            if (_snapItems != null && explorerHwnd == _snapHwnd
+                && string.Equals(dirKey, _snapDir, StringComparison.OrdinalIgnoreCase)
+                && (DateTime.UtcNow - _snapAt).TotalMilliseconds < ttl)
+                return _snapItems;
+            var list = new List<UiItemSnap>();
+            try
+            {
+                var root = AutomationElement.FromHandle(explorerHwnd);
+                if (root != null)
+                {
+                    var cond = new OrCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem));
+                    var items = root.FindAll(TreeScope.Descendants, cond);
+                    LogDetect("step:snap-found", items.Count + " items");
+                    if (items.Count == 0)
+                    {
+                        var container = FindItemsViewWalk(root);
+                        if (container != null)
+                        {
+                            items = container.FindAll(TreeScope.Descendants, cond);
+                            LogDetect("step:snap-container", items.Count + " items");
+                        }
+                    }
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        var it = items[i];
+                        try
+                        {
+                            // 多标签页里后台标签的条目仍在 UIA 树中，但不可见；绝不能参与命中
+                            if (it.Current.IsOffscreen) continue;
+                            var r = it.Current.BoundingRectangle;
+                            if (r.Width <= 0 || r.Height <= 0) continue;
+                            list.Add(new UiItemSnap { Name = it.Current.Name, Full = r, El = it });
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            _snapHwnd = explorerHwnd;
+            _snapDir = dirKey ?? "";
+            _snapItems = list;
+            _snapAt = DateTime.UtcNow;
+            return list;
+        }
+
+        public static string DetectHoverItemCore(int mx, int my, IntPtr explorerHwnd, out Rectangle rect, bool pointerStationary = false)
         {
             rect = Rectangle.Empty;
             var apt = new System.Windows.Point(mx, my);
@@ -431,54 +506,33 @@ namespace HoverExplorer
                 int bestDist = int.MaxValue;
                 try
                 {
-                    var root = AutomationElement.FromHandle(explorerHwnd);
-                    if (root != null)
+                    // 快照命中：FindAll 结果按 TTL 复用，不再每 tick 重跑（卡顿根源）。
+                    // dirKey 与活动目录绑定：切标签/进目录自动失效重建
+                    var snap = EnsureItemSnapshot(explorerHwnd, ExplorerSupport.CurrentActiveDir(explorerHwnd), pointerStationary);
+                    // 图标/缩略图 tile 之间的留白用精确矩形必 miss（no-item），
+                    // 对近方形 tile 给 8px 容差取最近命中；宽行（详细视图）保持精确，
+                    // 避免吃到滚动条/右侧空白
+                    for (int i = 0; i < snap.Count; i++)
                     {
-                        var cond = new OrCondition(
-                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
-                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem));
-                        var items = root.FindAll(TreeScope.Descendants, cond);
-                        LogDetect("step:m2-found", items.Count + " items");
-                        if (items.Count == 0)
+                        var s = snap[i];
+                        var r = s.Full;
+                        double top = r.Y;
+                        if (r.Height < 32) top = r.Y - 48;
+                        int tol = (r.Width <= (r.Bottom - r.Y) * 3 && (r.Bottom - r.Y) <= r.Width * 3) ? 8 : 0;
+                        int dx = mx < r.X ? (int)(r.X - mx) : (mx > r.Right ? (int)(mx - r.Right) : 0);
+                        int dy = Math.Max(my < top ? (int)(top - my) : 0, my > r.Bottom ? (int)(my - r.Bottom) : 0);
+                        if (dx <= tol && dy <= tol && dx + dy < bestDist)
                         {
-                            var container = FindItemsViewWalk(root);
-                            if (container != null)
-                            {
-                                items = container.FindAll(TreeScope.Descendants, cond);
-                                LogDetect("step:m2-container", items.Count + " items");
-                            }
+                            bestDist = dx + dy;
+                            bestItem = s.El;
+                            if (dx == 0 && dy == 0) break;   // 精确命中优先，立即返回
                         }
-                        // 图标/缩略图 tile 之间的留白用精确矩形必 miss（no-item），
-                        // 对近方形 tile 给 8px 容差取最近命中；宽行（详细视图）保持精确，
-                        // 避免吃到滚动条/右侧空白
-                        for (int i = 0; i < items.Count; i++)
-                        {
-                            var it = items[i];
-                            try
-                            {
-                                // 多标签页里后台标签的条目仍在 UIA 树中，但不可见；绝不能参与命中
-                                if (it.Current.IsOffscreen) continue;
-                                var r = it.Current.BoundingRectangle;
-                                double top = r.Y;
-                                if (r.Height < 32) top = r.Y - 48;
-                                int tol = (r.Width <= (r.Bottom - r.Y) * 3 && (r.Bottom - r.Y) <= r.Width * 3) ? 8 : 0;
-                                int dx = mx < r.X ? (int)(r.X - mx) : (mx > r.Right ? (int)(mx - r.Right) : 0);
-                                int dy = Math.Max(my < top ? (int)(top - my) : 0, my > r.Bottom ? (int)(my - r.Bottom) : 0);
-                                if (dx <= tol && dy <= tol && dx + dy < bestDist)
-                                {
-                                    bestDist = dx + dy;
-                                    bestItem = it;
-                                    if (dx == 0 && dy == 0) break;   // 精确命中优先，立即返回
-                                }
-                            }
-                            catch { }
-                        }
-                        if (bestItem != null)
-                        {
-                            item = bestItem;
-                            LogDetect("m2-hit", item.Current.ControlType.ProgrammaticName
-                                + (bestDist > 0 ? " (gap-tol " + bestDist + ")" : ""));
-                        }
+                    }
+                    if (bestItem != null)
+                    {
+                        item = bestItem;
+                        LogDetect("m2-hit", SafeCls(item)
+                            + (bestDist > 0 ? " (gap-tol " + bestDist + ")" : ""));
                     }
                 }
                 catch { }
@@ -537,8 +591,14 @@ namespace HoverExplorer
 
             if (!detailsView)
             {
-                detailsView = IsDetailsView(explorerHwnd, full);
-                FindNameArea(explorerHwnd, item, detailsView, full, out nameLeft, out nameRight, out nameTop, out nameHeight);
+                // 图标/缩略图 tile 高宽接近（明显不是细长列表行）时跳过列头检测：
+                // IsDetailsView→FindNameHeader 会在整棵 UIA 树跑 FindAll+BFS 三级兜底，
+                // 实测每次约 380-460ms；图标视图下它注定判定失败，却周期性冻结 UI 线程，
+                // 使"悬停延时 0 秒"仍出现近半秒卡顿，并顺带饿死关闭/点击逻辑。
+                bool looksLikeDetailsRow = full.Height >= 8 && full.Width > full.Height * 3;
+                detailsView = looksLikeDetailsRow && IsDetailsView(explorerHwnd, full);
+                if (detailsView)
+                    FindNameArea(explorerHwnd, item, detailsView, full, out nameLeft, out nameRight, out nameTop, out nameHeight);
                 // 走表头范围兜底时同样收缩到"图标+文件名"，否则名称列整列都会触发
                 if (detailsView && nameRight - nameLeft > 60)
                 {

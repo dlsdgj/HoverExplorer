@@ -8,7 +8,7 @@ namespace HoverExplorer.Wpf
 {
     // 可视化触发区域编辑器（编辑对象是"一个条目"）：
     //  - list：图标 + 文件名（按名称长度）为条目，左右两条线之间的区域=触发区；
-    //  - icon：单个大图标（含文件名）为条目，四条边围出的中间区域=触发区；
+    //  - icon：单个大图标（含文件名）为条目，矩形框内区域=触发区（框内拖动平移，边缘/四角微调）；
     // 数值支持百分比与像素两种单位（Config.TrigUnit），全 0 = 整条目触发。
     public class TriggerZoneEditor : FrameworkElement
     {
@@ -23,10 +23,12 @@ namespace HoverExplorer.Wpf
             set { SetValue(KindProperty, value); }
         }
 
-        private enum Edge { None, Left, Top, Right, Bottom }
+        private enum Edge { None, Left, Top, Right, Bottom, Move }
 
         private Edge _dragEdge = Edge.None;
         private int _dragPct;
+        private int[] _moveVals;   // Move 拖动时的 L/T/R/B 预览值
+        private Point _moveStart;
         private bool _dragging;
         private Edge _focusEdge = Edge.None;
         private DispatcherTimer _watch;
@@ -56,7 +58,8 @@ namespace HoverExplorer.Wpf
         private string Signature()
         {
             return Config.TrigUnitList + "," + Config.TrigUnitIcon + "|" + Config.TrigListLeft + "," + Config.TrigListRight +
-                   "," + Config.TrigIconLeft + "," + Config.TrigIconTop + "," + Config.TrigIconRight + "," + Config.TrigIconBottom;
+                   "," + Config.TrigIconLeft + "," + Config.TrigIconTop + "," + Config.TrigIconRight + "," + Config.TrigIconBottom +
+                   "," + Config.TrigIconRefW + "," + Config.TrigIconRefH;
         }
 
         // 单位切换等外部改动不会通知控件，用轻量轮询保证重绘
@@ -146,6 +149,16 @@ namespace HoverExplorer.Wpf
 
         private int Shown(Edge e)
         {
+            if (_dragging && _dragEdge == Edge.Move && _moveVals != null)
+            {
+                switch (e)
+                {
+                    case Edge.Left: return _moveVals[0];
+                    case Edge.Top: return _moveVals[1];
+                    case Edge.Right: return _moveVals[2];
+                    case Edge.Bottom: return _moveVals[3];
+                }
+            }
             return _dragging && _dragEdge == e ? _dragPct : Value(e);
         }
 
@@ -177,7 +190,57 @@ namespace HoverExplorer.Wpf
             val = Math.Max(MinFor(e), Math.Min(MaxFor(e), val));
             string key = KeyOf(e);
             if (key == null) return;
-            try { Cfg.Write(key, val); } catch { }
+            try
+            {
+                Cfg.Write(key, val);
+                // px 边界以当前预览条目尺寸为参考；运行时按实际 tile 尺寸还原，
+                // 否则大图标与中图标/桌面图标的宽高差会把触发区挤成竖条。
+                if (IsIcon && UsePx)
+                {
+                    Rect item = ItemRect;
+                    Cfg.Write("TrigIconRefW", Math.Max(1, (int)Math.Round(item.Width)));
+                    Cfg.Write("TrigIconRefH", Math.Max(1, (int)Math.Round(item.Height)));
+                }
+            }
+            catch { }
+            _signature = Signature();
+            InvalidateVisual();
+        }
+
+        // 右/下存储 0 表示贴条目末端，拖动时用满值参与计算更直观
+        private int FullSize(bool horizontal)
+        {
+            Rect item = ItemRect;
+            return UsePx
+                ? Math.Max(1, (int)Math.Round(horizontal ? item.Width : item.Height))
+                : 100;
+        }
+
+        private int[] CurrentBounds()
+        {
+            int fw = FullSize(true), fh = FullSize(false);
+            int l = Value(Edge.Left);
+            int t = Value(Edge.Top);
+            int r = Value(Edge.Right); if (r <= 0) r = fw;
+            int b = Value(Edge.Bottom); if (b <= 0) b = fh;
+            return new[] { l, t, r, b };
+        }
+
+        private void CommitMove()
+        {
+            if (_moveVals == null) return;
+            try
+            {
+                Cfg.Write("TrigIconLeft", _moveVals[0]);
+                Cfg.Write("TrigIconTop", _moveVals[1]);
+                Cfg.Write("TrigIconRight", _moveVals[2]);
+                Cfg.Write("TrigIconBottom", _moveVals[3]);
+                Rect item = ItemRect;
+                Cfg.Write("TrigIconRefW", Math.Max(1, (int)Math.Round(item.Width)));
+                Cfg.Write("TrigIconRefH", Math.Max(1, (int)Math.Round(item.Height)));
+            }
+            catch { }
+            _moveVals = null;
             _signature = Signature();
             InvalidateVisual();
         }
@@ -306,16 +369,30 @@ namespace HoverExplorer.Wpf
 
             var accentColor = accent is SolidColorBrush ? ((SolidColorBrush)accent).Color : Color.FromRgb(0, 103, 192);
             if (!allOff)
-            {
                 dc.DrawRectangle(new SolidColorBrush(accentColor) { Opacity = 0.20 }, null, inner);
-                var pen = new Pen(accent, 2);
+
+            var pen = new Pen(accent, 2);
+            if (IsIcon)
+            {
+                // 四条边界线换成完整矩形框；框内可整体拖动，四角小方块用于缩放
+                dc.DrawRoundedRectangle(null, pen, inner, 3, 3);
+                double hs = 5;
+                Point[] corners =
+                {
+                    new Point(inner.Left, inner.Top), new Point(inner.Right, inner.Top),
+                    new Point(inner.Left, inner.Bottom), new Point(inner.Right, inner.Bottom)
+                };
+                foreach (Point c in corners)
+                {
+                    var handle = new Rect(c.X - hs / 2, c.Y - hs / 2, hs, hs);
+                    dc.DrawRectangle(accent, new Pen(Brushes.White, 1), handle);
+                }
+            }
+            else
+            {
                 if (l > 0) dc.DrawLine(pen, new Point(leftB, item.Top), new Point(leftB, item.Bottom));
                 if (Shown(Edge.Right) > 0)
                     dc.DrawLine(pen, new Point(rightB, item.Top), new Point(rightB, item.Bottom));
-                if (IsIcon && t > 0)
-                    dc.DrawLine(pen, new Point(item.Left, topB), new Point(item.Right, topB));
-                if (IsIcon && Shown(Edge.Bottom) > 0)
-                    dc.DrawLine(pen, new Point(item.Left, bottomB), new Point(item.Right, bottomB));
             }
 
             DrawZoneLabel(dc, item, stage, allOff, sub, accent);
@@ -382,6 +459,11 @@ namespace HoverExplorer.Wpf
                 }
                 if (d <= tol && d < bestDist) { best = e; bestDist = d; }
             }
+            if (best == Edge.None && IsIcon)
+            {
+                var zone = new Rect(leftB, topB, Math.Max(0, rightB - leftB), Math.Max(0, bottomB - topB));
+                if (zone.Contains(p)) return Edge.Move;   // 框内整体拖动
+            }
             return best;
         }
 
@@ -389,12 +471,18 @@ namespace HoverExplorer.Wpf
         {
             base.OnMouseLeftButtonDown(e);
             Focus();
-            Edge edge = HitEdge(e.GetPosition(this));
+            Point p = e.GetPosition(this);
+            Edge edge = HitEdge(p);
             if (edge == Edge.None) return;
             _focusEdge = edge;
-            if (e.ClickCount == 2) { Commit(edge, 0); return; }
+            if (e.ClickCount == 2 && edge != Edge.Move) { Commit(edge, 0); return; }
+            if (edge == Edge.Move)
+            {
+                _moveVals = CurrentBounds();
+                _moveStart = p;
+            }
+            else _dragPct = Value(edge);
             _dragEdge = edge;
-            _dragPct = Value(edge);
             _dragging = true;
             CaptureMouse();
             e.Handled = true;
@@ -407,19 +495,45 @@ namespace HoverExplorer.Wpf
             if (_dragging)
             {
                 Rect item = ItemRect;
-                // 数值=边界位置：一律从条目左/上侧量起
-                double d = IsHorizontal(_dragEdge) ? p.X - item.Left : p.Y - item.Top;
-                int val = UsePx
-                    ? (int)Math.Round(d)
-                    : (int)Math.Round(d / (IsHorizontal(_dragEdge) ? item.Width : item.Height) * 100);
-                _dragPct = Math.Max(MinFor(_dragEdge), Math.Min(MaxFor(_dragEdge), val));
+                if (_dragEdge == Edge.Move)
+                {
+                    // 拖动矩形框：四条边界一起平移，尺寸不变
+                    int dx = UsePx
+                        ? (int)Math.Round(p.X - _moveStart.X)
+                        : (int)Math.Round((p.X - _moveStart.X) / item.Width * 100);
+                    int dy = UsePx
+                        ? (int)Math.Round(p.Y - _moveStart.Y)
+                        : (int)Math.Round((p.Y - _moveStart.Y) / item.Height * 100);
+                    MoveZoneBy(dx, dy);
+                }
+                else
+                {
+                    // 数值=边界位置：一律从条目左/上侧量起
+                    double d = IsHorizontal(_dragEdge) ? p.X - item.Left : p.Y - item.Top;
+                    int val = UsePx
+                        ? (int)Math.Round(d)
+                        : (int)Math.Round(d / (IsHorizontal(_dragEdge) ? item.Width : item.Height) * 100);
+                    _dragPct = Math.Max(MinFor(_dragEdge), Math.Min(MaxFor(_dragEdge), val));
+                }
                 InvalidateVisual();
                 return;
             }
             Edge hover = HitEdge(p);
-            Cursor = hover == Edge.Left || hover == Edge.Right ? Cursors.SizeWE
+            Cursor = hover == Edge.Move ? Cursors.SizeAll
+                : hover == Edge.Left || hover == Edge.Right ? Cursors.SizeWE
                 : hover == Edge.Top || hover == Edge.Bottom ? Cursors.SizeNS
                 : Cursors.Arrow;
+        }
+
+        private void MoveZoneBy(int dx, int dy)
+        {
+            if (_moveVals == null) _moveVals = CurrentBounds();
+            int fw = FullSize(true), fh = FullSize(false);
+            int l = _moveVals[0], t = _moveVals[1], r = _moveVals[2], b = _moveVals[3];
+            int w = Math.Max(1, r - l), h = Math.Max(1, b - t);
+            l = Math.Max(0, Math.Min(l + dx, fw - w)); r = l + w;
+            t = Math.Max(0, Math.Min(t + dy, fh - h)); b = t + h;
+            _moveVals = new[] { l, t, r, b };
         }
 
         private static bool IsHorizontal(Edge e)
@@ -433,7 +547,8 @@ namespace HoverExplorer.Wpf
             if (!_dragging) return;
             _dragging = false;
             ReleaseMouseCapture();
-            Commit(_dragEdge, _dragPct);
+            if (_dragEdge == Edge.Move) CommitMove();
+            else Commit(_dragEdge, _dragPct);
             _dragEdge = Edge.None;
             e.Handled = true;
         }
@@ -444,6 +559,17 @@ namespace HoverExplorer.Wpf
             Edge edge = _focusEdge;
             if (edge == Edge.None) return;
             int step = (Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? 5 : 1;
+            if (edge == Edge.Move)
+            {
+                int dx = e.Key == Key.Right ? step : e.Key == Key.Left ? -step : 0;
+                int dy = e.Key == Key.Down ? step : e.Key == Key.Up ? -step : 0;
+                if (dx == 0 && dy == 0) return;
+                _moveVals = CurrentBounds();
+                MoveZoneBy(dx, dy);
+                CommitMove();
+                e.Handled = true;
+                return;
+            }
             int delta = 0;
             if ((edge == Edge.Left || edge == Edge.Right) && (e.Key == Key.Left || e.Key == Key.Right))
                 delta = e.Key == Key.Right ? step : -step;

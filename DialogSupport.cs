@@ -71,6 +71,11 @@ namespace HoverExplorer
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+        private const uint GW_OWNER = 4;
+
         internal static bool IsDialogAlive(IntPtr dlg)
         {
             try { return dlg != IntPtr.Zero && IsWindow(dlg); } catch { return false; }
@@ -286,6 +291,23 @@ namespace HoverExplorer
             return sb.ToString();
         }
 
+        // 对话框内是否含文件视图（打开/另存为对话框特有；"打开方式"等对话框没有）
+        private static bool HasShellFileView(IntPtr dlg)
+        {
+            bool found = false;
+            try
+            {
+                NativeMethods.EnumChildWindows(dlg, delegate(IntPtr h, IntPtr l)
+                {
+                    string c = NativeMethods.GetClassOf(h);
+                    if (c == "SHELLDLL_DefView" || c == "DirectUIHWND") { found = true; return false; }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
+
         internal static string DetectHoverItem(int mx, int my, out Rectangle rect, out bool isDir)
         {
             rect = Rectangle.Empty;
@@ -296,6 +318,26 @@ namespace HoverExplorer
 
             IntPtr dlg = AncestorOfClass(hwnd, "#32770");
             if (dlg == IntPtr.Zero) return null;
+            // 本 UI 线程上的模态对话框（如 shell 右键"打开方式 → 选择应用"由 shell 在本线程弹出）：
+            // 同线程 UIA 查询会与模态消息循环互相等待造成对话框卡死，且这类对话框也不该出预览面板，直接跳过
+            uint dlgPid;
+            uint dlgTid = NativeMethods.GetWindowThreadProcessId(dlg, out dlgPid);
+            if (dlgTid != 0 && dlgTid == NativeMethods.GetCurrentThreadId()) return null;
+            // 仅探真正的文件对话框（内含 SHELLDLL_DefView/DirectUIHWND 文件视图）。
+            // "打开方式/选择应用"等 shell 对话框没有文件视图，UIA 探测它们会与其初始化期间
+            // 发往 HE owner 窗口的同步消息互相等待，造成对话框"未响应"（实测卡死，杀 HE 即恢复）
+            if (!HasShellFileView(dlg))
+            {
+                Log("skip:" + dlg, "skip dlg=" + dlg + " (no shell file view, avoid UIA)");
+                return null;
+            }
+            // shell 菜单（打开方式等）弹出的对话框即使含文件视图也不能探测：其宿主线程
+            // 初始化时会向 HE owner 窗口 SendMessage，UIA 探测与其互相等待 → 双方挂死（实测）
+            if (GetWindow(dlg, GW_OWNER) == ShellContextMenu.OwnerHandle())
+            {
+                Log("skip:" + dlg, "skip dlg=" + dlg + " (owned by shell-menu helper)");
+                return null;
+            }
             Log("enter:" + dlg, "enter dlg=" + dlg + " chain=" + ClassChainOf(hwnd, 8));
 
             if (_missHwnd == dlg && (DateTime.UtcNow - _missAt).TotalMilliseconds < 300) return null;

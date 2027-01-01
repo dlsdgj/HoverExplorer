@@ -18,6 +18,11 @@ namespace HoverExplorer
 
         public static List<string> Snapshot() { return new List<string>(_items); }
 
+        public static bool Contains(string path)
+        {
+            return !string.IsNullOrEmpty(path) && _items.Exists(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+        }
+
         public static void Toggle(string path)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;

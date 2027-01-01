@@ -261,8 +261,9 @@ namespace HoverExplorer
 
                 string text = (i + 1) + ". " + p.Name;
                 Color fg = sel ? Config.FG : Config.PlaceholderFg;
-                TextRenderer.DrawText(g, text, Font, new Point(tx + TapeW + Dpi.S(8), top + Dpi.S(5)), fg,
-                    TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                using (var br = new SolidBrush(fg))
+                    TextPaint.DrawLeft(g, text, Font, br,
+                        new RectangleF(tx + TapeW + Dpi.S(8), top, Math.Max(0, Width - tx - TapeW - Dpi.S(16)), RowH));
             }
             using (var pen = new Pen(Config.Border))
                 g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);

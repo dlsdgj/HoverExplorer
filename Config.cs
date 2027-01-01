@@ -183,6 +183,10 @@ namespace HoverExplorer
         public static int TrigUnit = 0;    // 旧版共用单位（仅用于迁移）
         public static int TrigUnitList = 0; // 列表视图单位：0=百分比 1=像素
         public static int TrigUnitIcon = 0; // 图标视图单位：0=百分比 1=像素
+        // 图标视图 px 边界的设置面板参考条目尺寸（逻辑像素）：运行时按实际条目尺寸
+        // 还原边界与宽高，避免大图标右侧留空、中图标/桌面图标被压成竖条。
+        public static int TrigIconRefW = 96;
+        public static int TrigIconRefH = 80;
 
         // 触发区边界位置换算：size=条目宽或高；val=边界距条目左/上侧的数值；
         // unit=0 按百分比(0-100)，unit=1 按逻辑像素并随 DPI 缩放
@@ -233,20 +237,14 @@ namespace HoverExplorer
             catch { }
             return d;
         }
-        public static int SubHoverDelay = 150;
+        public static int SubHoverDelay = 100;
         public static double CloseDelay = 0.35;
         // 鼠标离开后关闭列表/预览窗的统一延迟（毫秒）：面板、预览窗、历史·收藏列表共用
         public static int CloseDelayMs { get { return Math.Max(50, (int)Math.Round(CloseDelay * 1000)); } }
-        // 触发区域（收藏·历史入口）悬停延时（毫秒），独立于文件夹悬停延时
-        public static int EntryRectDelayMs = 300;
-        // 历史·收藏分组标签悬停延时（毫秒）：0=立即切换（原行为），>0=停留达标才切换
-        public static int GroupHoverDelayMs = 0;
-        // 历史·收藏分组标题展开模式：关闭=省略号截断，开启=完整标题自动换行
-        public static bool EntryGroupTitleExpand = false;
-        // 桌面"历史"虚拟文件夹：开启后桌面显示历史图标，悬停弹出历史·收藏面板
-        public static bool DesktopHistoryIcon = false;
-        // 图标位置（逻辑像素；0,0 = 未设置，启动时放桌面右上角）
-        public static int DesktopHistoryIconX = 0, DesktopHistoryIconY = 0;
+        // 触发区域（收藏入口）悬停延时（毫秒），独立于文件夹悬停延时
+        public static int EntryRectDelayMs = 120;
+        // 桌面卡片徽章悬停延时（毫秒）：文件夹徽章弹列表；文件徽章在此基础上再 +400ms 弹预览
+        public static int CardBadgeHoverDelayMs = 400;
         // 暂停触控区驻留延时（毫秒）：驻留多久切换悬停启用/暂停，与收藏·历史触发区域延时相互独立
         public static int PauseRectDelayMs = 300;
         // 暂停触控区：鼠标驻留屏幕角落切换悬停启用/暂停（0=关 1=左上 2=右上 3=左下 4=右下）
@@ -275,6 +273,9 @@ namespace HoverExplorer
         // 收藏·历史列表宽度：0=按内容自适应；>0=用户拖宽后记忆
         public static int EntryListW = 0;
         public static int EntryListH = 0;
+        // 记住的批量重命名窗口尺寸（逻辑像素，0 = 未设置走默认）；宽高一起记忆
+        public static int BatchRenameW = 0;
+        public static int BatchRenameH = 0;
 
         // 窗口边角风格：0=直角（锐利卡片风）1=圆角·粗描边（DWM 圆角 + 3px 自绘描边，默认）
         public static int WindowCorners = 1;
@@ -342,6 +343,21 @@ namespace HoverExplorer
         public static bool TrayShowHideTray = true;
         public static bool TrayShowAddCard = true;
         public static int TrayMiddleAction = 1;
+        // 中键快捷动作：0=无 1=重命名 2=删除(回收站) 3=打开设置 4=重启 5=关闭
+        public static int MidClickTriggerAction = 0;
+        public static int MidClickListTitleAction = 0;
+        public static int MidClickListRowAction = 0;
+        public static int MidClickPreviewTitleAction = 0;
+        public static int MidClickPreviewAreaAction = 0;
+        public static int MidClickListHeaderAction = 0;   // 列表标题栏（名称行整条，区别于标题文字）
+        // 快捷动作：0=无 1=重命名 2=删除(回收站) 3=打开设置 4=重启 5=关闭 6=切换深浅模式 7=固定为桌面卡片 8=设为列表背景 9=进入多选
+        public static int MidHoldTriggerAction = 0;
+        public static int MidHoldListTitleAction = 0;
+        public static int MidHoldListHeaderAction = 0;
+        public static int MidHoldListRowAction = 0;
+        public static int MidHoldPreviewTitleAction = 0;
+        public static int MidHoldPreviewAreaAction = 0;
+        public static int MidHoldDelayMs = 450;
         public static bool HotkeyEnabled = true;
         public static int HotkeyModifiers = 0x2 | 0x1; // Ctrl+Alt
         public static int HotkeyKey = 81; // Q
@@ -367,12 +383,20 @@ namespace HoverExplorer
         public static readonly int EntryRecentMax = 15;
         // 鼠标离开启用的面板/预览不自动关闭，点击其他位置才收起
         public static bool KeepOnLeave = false;
+        // 收藏·历史面板是否置顶（面板上的置顶按钮切换，持久化记住）
+        public static bool EntryListTopMost = true;
+        // 文件列表面板/预览窗口是否置顶（置顶按钮切换，持久化记住；关=面板与预览允许被其他窗口覆盖）
+        public static bool PanelTopMost = true;
+        // 幻灯片轮播间隔（ms）：预览窗幻灯片控制条 −/+ 调整，持久化记住
+        public static int SlideIntervalMs = 3000;
         // 行布局互换：名称靠右，大小/子项数与行内按钮靠左（左侧移动不触发悬停调度）
         public static bool RowSwapSides = false;
         // 名称靠右时隐藏行右侧的预览触发带分隔线（仅隐藏线，触发区仍有效）
         public static bool RowHideBandLine = false;
         // 列表底部格式筛选：关闭后 PopupForm 底部状态栏不显示格式标签（保留拖动/点击展开搜索入口）
         public static bool StatusFilter = true;
+        // 各文件夹的格式筛选记忆：path<TAB>选中逗号串<TAB>反选逗号串;...
+        public static string FolderFilterState = "";
         // 在列表标题的"N 项"计数右侧显示 HE 自身的 CPU/内存占用（默认关闭）
         public static bool ShowResourceUsage = false;
         // 互换布局的分栏分隔线位置（行内 X 像素）；0=自动（按钮组+大小列宽度），拖动后持久化
@@ -380,6 +404,18 @@ namespace HoverExplorer
         // 行右侧的"预览触发带"宽度（px）。分隔线可拖动调整；悬停只在该带内触发预览，
         // 按钮区/内容区不会误触发。0 视为整行触发（兼容旧行为）
         public static int RowTriggerW = 28;
+        // 收藏面板行右侧触发带宽度（px），与文件夹列表 RowTriggerW 分离，各自拖动调整互不影响。
+        // 旧配置无此键时继承 RowTriggerW（见 Load 迁移）
+        public static int EntryRowTriggerW = 28;
+        // 收藏面板每列目标宽度（px，逻辑像素）：决定列数并影响实际均分列宽。120~420
+        public static int EntryColW = 190;
+        // 列表面板图片背景：完整图片路径或文件夹路径（空=关闭；文件夹=循环播放其中图片）；
+        // 模糊半径（px，0=不模糊）；定时换图秒数（0=关闭）；每次打开列表换图
+        public static string ListBgImage = "";
+        public static int ListBgBlur = 16;
+        public static int ListBgVeil = 150;   // 列表背景图上的底色遮罩浓度：0=完全透出图片，255≈纯色（保证文字可读）
+        public static int ListBgInterval = 0;
+        public static bool ListBgOnOpen = false;
         // 悬停门控：按住所选修饰键才触发，重命名/多选等操作不被弹窗干扰。
         // 文件夹列表与文件预览两套，各自独立开关与键位；门控只拦第一级触发，面板内部免键
         public static bool FolderGateEnabled = false;
@@ -391,15 +427,35 @@ namespace HoverExplorer
         // 视频预览默认静音（办公室友好）：悬停触发的视频先无声播放，点控制条喇叭键恢复
         // 新装默认关闭该开关（即视频预览默认带声音）
         public static bool PreviewMuted = false;
+        // 视频预览固定键动作：0=无 1=播放/暂停 2=快退5秒 3=快进5秒 4=静音切换 5=倍速- 6=倍速+ 7=关闭预览
+        // 键位固定为 P / J / L / N / [ / ] / X，仅在视频预览打开时由键盘钩子分发
+        public static int VideoKeyPAction = 1;
+        public static int VideoKeyJAction = 2;
+        public static int VideoKeyLAction = 3;
+        public static int VideoKeyNAction = 4;
+        public static int VideoKeyLeftBracketAction = 5;
+        public static int VideoKeyRightBracketAction = 6;
+        public static int VideoKeyXAction = 7;
+        // 视频播放结束后的动作：0=暂停 1=循环播放 2=播放下一文件 3=播放上一文件
+        public static int VideoEndAction = 1;
         // 文件预览窗口：标题栏下方显示信息 + 操作栏（类型/大小/行数/时间与复制操作）
         public static bool PreviewInfoBar = true;
         // 信息/操作栏固定字号（pt）；字段名沿用旧配置键，兼容已保存的 config.json
         public static float PreviewInfoBarFontMax = 10f;
         // 信息/操作栏字体族（下拉可选系统字体），默认等宽中文
         public static string PreviewInfoBarFontName = "Microsoft YaHei Mono";
-        // 文件夹列表排列方式（全局）：name/size/date + 升降序，切换排序按钮时更新
+        // 文件夹列表排列方式（全局默认）：name/size/date + 升降序；设置面板改默认时未单独覆盖的文件夹跟随
         public static string SortMode = "date";
         public static bool SortDesc = true;
+        // 每文件夹独立排序：键=规范化文件夹路径，值="name|True"/"size|False" 等。
+        // 只保存与全局默认排序不同的文件夹；改回与默认一致即移除该记录。
+        public static Dictionary<string, string> FolderSortOverrides =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // 每文件夹独立的"图标预览"模式（与排序记忆彼此独立）：只保存已开启的文件夹
+        public static Dictionary<string, bool> FolderIconPreview =
+            new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        // 图标预览模式下是否显示瓦片文件名称（表头紧跟图标预览按钮的 Aa 按钮切换，全局记忆）
+        public static bool IconPreviewShowNames = true;
         public static string Language = "zh";
         public static string Theme = "light";
         // 桌面卡片配色索引（独立于 Theme：面板主题不影响卡片；卡片上滚轮可循环切换）
@@ -436,6 +492,8 @@ namespace HoverExplorer
         public static float ListMetaFontSize = Math.Max(6.5f, FontSize - 2);     // 元信息（大小/计数）：现状 FontSize-2
         public static string ListSourceFontName = ListFontName;
         public static float ListSourceFontSize = Math.Max(6.5f, FontSize - 2);   // 来源角标（FILE/CLIP）：现状 FontSize-2
+        public static string ListHintFontName = ListFontName;
+        public static float ListHintFontSize = Math.Max(7f, FontSize - 1);       // 底部提示标题：默认 FontSize-1，元信息再小一号
 
         // ===== 统一界面字体 + 点选覆盖模型 =====
         // 所有列表面板文字默认跟随这套字体/字号（字号按比例缩放）；
@@ -475,6 +533,7 @@ namespace HoverExplorer
             {
                 case "subtitle": case "code": case "chip": return Math.Max(6.5f, b - 1f);
                 case "meta": case "source": return Math.Max(6.5f, b - 2f);
+                case "hint": return Math.Max(7f, b - 1f);
                 default: return b;
             }
         }
@@ -510,6 +569,7 @@ namespace HoverExplorer
         public static Font ListChipFont() { return ListPartFont("chip", ListChipFontName, ListChipFontSize, FontStyle.Regular); }
         public static Font ListMetaFont() { return ListPartFont("meta", ListMetaFontName, ListMetaFontSize, FontStyle.Regular); }
         public static Font ListSourceFont() { return ListPartFont("source", ListSourceFontName, ListSourceFontSize, FontStyle.Regular); }
+        public static Font ListHintFont() { return ListPartFont("hint", ListHintFontName, ListHintFontSize, FontStyle.Regular); }
         public static Color BG, FG, BgHover, BgDir, FgDir, DropHighlight, BgSel, Border, PlaceholderFg, Accent, BtnHover;
 
         static Config()
@@ -571,8 +631,8 @@ namespace HoverExplorer
             ApplyListPalette();
         }
 
-        // 列表配色 15 变量（仅浅色启用自定义；深色=主题色）。用户可粘贴 key=#hex 覆盖
-        public static Color ListBg, ListZb, ListFg, ListMu, ListHv, ListSel, ListSelFg, ListBar, ListDrop, ListAc, ListAcFg, ListBd, ListSb, ListHdbg, ListBtnHv;
+        // 列表配色变量（仅浅色启用自定义；深色=主题色）。用户可粘贴 key=#hex 覆盖
+        public static Color ListBg, ListZb, ListFg, ListMu, ListHv, ListSel, ListSelFg, ListBar, ListDrop, ListAc, ListAcFg, ListBd, ListSb, ListHdbg, ListBtnHv, ListHint, ListHintBg, ListHintMeta;
         // 用户粘贴的原始文本（key=#hex 每行一个，# 可省略；空=暖灰斑马默认）
         public static string ListPalette = "";
         // 已保存的配色方案列表，格式：每行 name=escapedText（text 中 \n→\\n、=→\\e）；空=无方案
@@ -596,6 +656,32 @@ namespace HoverExplorer
             return list;
         }
 
+        // 自定义颜色改动后写回当前方案：按内容定位当前 ListPalette 所在的已保存方案，
+        // 找到就原地更新；没找到（原始/未保存方案）则保存为"自定义"方案。
+        public static void UpdateCurrentPaletteScheme(string text)
+        {
+            var all = PaletteSchemes();
+            string cur = (ListPalette ?? "").Trim();
+            bool found = false;
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (!string.Equals((all[i].Value ?? "").Trim(), cur, StringComparison.Ordinal)) continue;
+                all[i] = new KeyValuePair<string, string>(all[i].Key, text);
+                found = true;
+                break;
+            }
+            if (!found) all.Add(new KeyValuePair<string, string>("自定义", text));
+            var sb = new StringBuilder();
+            foreach (var kv in all)
+            {
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(kv.Key.Replace("=", "\\e")).Append('=')
+                  .Append((kv.Value ?? "").Replace("\n", "\\n").Replace("=", "\\e"));
+            }
+            ListPalettesData = sb.ToString();
+            ListPalette = text;
+        }
+
         public static void ApplyListPalette()
         {
             bool dark = IsDark;
@@ -606,6 +692,7 @@ namespace HoverExplorer
                 ListBar = BtnHover; ListDrop = DropHighlight;
                 ListAc = Accent; ListAcFg = Color.White; ListBd = Border;
                 ListSb = Border; ListHdbg = BgHover; ListBtnHv = BtnHover;
+                ListHint = FG; ListHintBg = BgHover; ListHintMeta = PlaceholderFg;
                 return;
             }
             // 浅色默认：暖灰斑马
@@ -624,6 +711,9 @@ namespace HoverExplorer
             ListSb = ColorTranslator.FromHtml("#c4b399");
             ListHdbg = ColorTranslator.FromHtml("#f0e8dc");
             ListBtnHv = ColorTranslator.FromHtml("#e0d0b8");
+            ListHint = ColorTranslator.FromHtml("#3b2f25");
+            ListHintMeta = ColorTranslator.FromHtml("#8a7664");
+            ListHintBg = ColorTranslator.FromHtml("#efe6d6");
             // 新装用户（无自定义配色）：默认采用当前壁纸主色，而非固定浅色
             if (string.IsNullOrEmpty(ListPalette))
             {
@@ -631,7 +721,7 @@ namespace HoverExplorer
                 if (!string.IsNullOrEmpty(wp)) { ListPalette = wp; }
                 else return;
             }
-            bool sawHdbg = false;
+            bool sawHdbg = false, sawAc = false, sawAcFg = false, sawDrop = false, sawSb = false, sawBtnHv = false;
             foreach (var line in ListPalette.Split('\n'))
             {
                 var t = line.Trim().TrimEnd('\\');   // 容错：AI 输出可能每行尾带反斜线/代码块标记
@@ -656,17 +746,27 @@ namespace HoverExplorer
                     case "sel": ListSel = c; break;
                     case "selfg": ListSelFg = c; break;
                     case "bar": ListBar = c; break;
-                    case "drop": ListDrop = c; break;
-                    case "ac": ListAc = c; break;
-                    case "acfg": ListAcFg = c; break;
+                    case "drop": ListDrop = c; sawDrop = true; break;
+                    case "ac": ListAc = c; sawAc = true; break;
+                    case "acfg": ListAcFg = c; sawAcFg = true; break;
                     case "bd": ListBd = c; break;
-                    case "sb": ListSb = c; break;
+                    case "sb": ListSb = c; sawSb = true; break;
                     case "hdbg": ListHdbg = c; sawHdbg = true; break;
-                    case "btnhv": ListBtnHv = c; break;
+                    case "btnhv": ListBtnHv = c; sawBtnHv = true; break;
+                    case "hint": ListHint = c; break;
+                    case "hintbg": ListHintBg = c; break;
+                    case "hintmeta": ListHintMeta = c; break;
                 }
             }
             // 方案未单独定义表头底时跟随方案背景：否则深色方案下顶栏标题与搜索框残留浅色
             if (!sawHdbg) ListHdbg = ListBg;
+            // 方案未定义的强调/辅助色从方案主色派生：否则图标模式按钮（激活态=ac）、
+            // 滚动条（sb）、按钮悬停（btnhv）、拖放高亮（drop）残留内置暖棕默认值，与方案不搭
+            if (!sawAc) ListAc = ListSel;
+            if (!sawAcFg) ListAcFg = ListSelFg;
+            if (!sawDrop) ListDrop = ListSel;
+            if (!sawSb) ListSb = ListBd;
+            if (!sawBtnHv) ListBtnHv = ListHv;
         }
 
         // 从当前壁纸采样主色并生成列表配色文本（新装用户默认配色用）。结果缓存，避免 ApplyListPalette 频繁调用时反复解码图片。
@@ -714,7 +814,8 @@ namespace HoverExplorer
                 return "bg=" + HexOf(bg) + "\nzb=" + HexOf(zb) + "\nfg=" + HexOf(fg) + "\nmu=" + HexOf(mu) +
                     "\nhv=" + HexOf(hv) + "\nsel=" + HexOf(sel) + "\nselfg=FFFFFF\nbar=" + HexOf(hv) +
                     "\ndrop=" + HexOf(sel) + "\nac=" + HexOf(sel) + "\nacfg=FFFFFF\nbd=" + HexOf(bd) +
-                    "\nsb=" + HexOf(bd) + "\nhdbg=" + HexOf(zb) + "\nbtnhv=" + HexOf(hv) + "\n";
+                    "\nsb=" + HexOf(bd) + "\nhdbg=" + HexOf(zb) + "\nbtnhv=" + HexOf(hv) + "\nhint=" + HexOf(fg) +
+                    "\nhintbg=" + HexOf(zb) + "\nhintmeta=" + HexOf(mu) + "\n";
             }
             catch { return null; }
         }
@@ -737,7 +838,8 @@ namespace HoverExplorer
             {
                 {"bg",ListBg},{"zb",ListZb},{"fg",ListFg},{"mu",ListMu},{"hv",ListHv},
                 {"sel",ListSel},{"selfg",ListSelFg},{"bar",ListBar},{"drop",ListDrop},{"ac",ListAc},
-                {"acfg",ListAcFg},{"bd",ListBd},{"sb",ListSb},{"hdbg",ListHdbg},{"btnhv",ListBtnHv},
+                {"acfg",ListAcFg},{"bd",ListBd},{"sb",ListSb},{"hdbg",ListHdbg},{"hint",ListHint},
+                {"hintbg",ListHintBg},{"hintmeta",ListHintMeta},
             };
             if (string.IsNullOrEmpty(text)) return map;
             foreach (var line in text.Split('\n'))
@@ -812,14 +914,12 @@ namespace HoverExplorer
                         case "PreviewAudioCollapsed": PreviewAudioCollapsed = Convert.ToBoolean(v); break;
                         case "EntryListW": EntryListW = Convert.ToInt32(v); break;
                         case "EntryListH": EntryListH = Convert.ToInt32(v); break;
+                        case "BatchRenameW": BatchRenameW = Convert.ToInt32(v); break;
+                        case "BatchRenameH": BatchRenameH = Convert.ToInt32(v); break;
 
                         case "WindowCorners": WindowCorners = Convert.ToInt32(v); break;
                         case "EntryRectDelayMs": EntryRectDelayMs = Convert.ToInt32(v); break;
-                        case "GroupHoverDelayMs": GroupHoverDelayMs = Math.Max(0, Convert.ToInt32(v)); break;
-                        case "EntryGroupTitleExpand": EntryGroupTitleExpand = Convert.ToBoolean(v); break;
-                        case "DesktopHistoryIcon": DesktopHistoryIcon = Convert.ToBoolean(v); break;
-                        case "DesktopHistoryIconX": DesktopHistoryIconX = Convert.ToInt32(v); break;
-                        case "DesktopHistoryIconY": DesktopHistoryIconY = Convert.ToInt32(v); break;
+                        case "CardBadgeHoverDelayMs": CardBadgeHoverDelayMs = Math.Max(50, Convert.ToInt32(v)); break;
                         case "PauseRectDelayMs": PauseRectDelayMs = Convert.ToInt32(v); break;
                         case "PreviewMaxRatio": PreviewMaxRatio = Convert.ToDouble(v); break;
                         case "PanelWidth": PanelWidth = Convert.ToInt32(v); break;
@@ -857,6 +957,8 @@ namespace HoverExplorer
                         case "TrigUnit": TrigUnit = Math.Max(0, Math.Min(1, Convert.ToInt32(v))); break;
                         case "TrigUnitList": TrigUnitList = Math.Max(0, Math.Min(1, Convert.ToInt32(v))); break;
                         case "TrigUnitIcon": TrigUnitIcon = Math.Max(0, Math.Min(1, Convert.ToInt32(v))); break;
+                        case "TrigIconRefW": TrigIconRefW = Math.Max(1, Math.Min(400, Convert.ToInt32(v))); break;
+                        case "TrigIconRefH": TrigIconRefH = Math.Max(1, Math.Min(400, Convert.ToInt32(v))); break;
                         case "FolderIconTrigger": FolderIconTrigger = Convert.ToInt32(v); break;
                         case "PreviewAudio": PreviewAudio = Convert.ToBoolean(v); break;
                         case "PreviewDocument": PreviewDocument = Convert.ToBoolean(v); break;
@@ -892,6 +994,19 @@ namespace HoverExplorer
                         case "TrayShowHideTray": TrayShowHideTray = Convert.ToBoolean(v); break;
                         case "TrayShowAddCard": TrayShowAddCard = Convert.ToBoolean(v); break;
                         case "TrayMiddleAction": TrayMiddleAction = Convert.ToInt32(v); break;
+                        case "MidClickTriggerAction": MidClickTriggerAction = Convert.ToInt32(v); break;
+                        case "MidClickListTitleAction": MidClickListTitleAction = Convert.ToInt32(v); break;
+                        case "MidClickListRowAction": MidClickListRowAction = Convert.ToInt32(v); break;
+                        case "MidClickPreviewTitleAction": MidClickPreviewTitleAction = Convert.ToInt32(v); break;
+                        case "MidClickPreviewAreaAction": MidClickPreviewAreaAction = Convert.ToInt32(v); break;
+                        case "MidClickListHeaderAction": MidClickListHeaderAction = Convert.ToInt32(v); break;
+                        case "MidHoldTriggerAction": MidHoldTriggerAction = Convert.ToInt32(v); break;
+                        case "MidHoldListTitleAction": MidHoldListTitleAction = Convert.ToInt32(v); break;
+                        case "MidHoldListHeaderAction": MidHoldListHeaderAction = Convert.ToInt32(v); break;
+                        case "MidHoldListRowAction": MidHoldListRowAction = Convert.ToInt32(v); break;
+                        case "MidHoldPreviewTitleAction": MidHoldPreviewTitleAction = Convert.ToInt32(v); break;
+                        case "MidHoldPreviewAreaAction": MidHoldPreviewAreaAction = Convert.ToInt32(v); break;
+                        case "MidHoldDelayMs": MidHoldDelayMs = Convert.ToInt32(v); break;
                         case "HotkeyEnabled": HotkeyEnabled = Convert.ToBoolean(v); break;
                         case "HotkeyModifiers": HotkeyModifiers = Convert.ToInt32(v); break;
                         case "HotkeyKey": HotkeyKey = Convert.ToInt32(v); break;
@@ -949,18 +1064,37 @@ namespace HoverExplorer
                             foreach (var f in (System.Collections.ArrayList)v) RecentFolders.Add(Convert.ToString(f));
                             break;
                         case "KeepOnLeave": KeepOnLeave = Convert.ToBoolean(v); break;
+                        case "EntryListTopMost": EntryListTopMost = Convert.ToBoolean(v); break;
+                        case "PanelTopMost": PanelTopMost = Convert.ToBoolean(v); break;
+                        case "SlideIntervalMs": SlideIntervalMs = Math.Max(500, Math.Min(30000, Convert.ToInt32(v))); break;
                         case "RowSwapSides": RowSwapSides = Convert.ToBoolean(v); break;
                         case "RowHideBandLine": RowHideBandLine = Convert.ToBoolean(v); break;
                         case "StatusFilter": StatusFilter = Convert.ToBoolean(v); break;
+                        case "FolderFilterState": FolderFilterState = Convert.ToString(v); break;
                         case "ShowResourceUsage": ShowResourceUsage = Convert.ToBoolean(v); break;
                         case "RowSplitX": RowSplitX = Convert.ToInt32(v); break;
                         case "RowTriggerW": RowTriggerW = Convert.ToInt32(v); break;
+                        case "EntryRowTriggerW": EntryRowTriggerW = Convert.ToInt32(v); break;
+                        case "EntryColW": EntryColW = Math.Max(120, Math.Min(420, Convert.ToInt32(v))); break;
+                        case "ListBgImage": ListBgImage = Convert.ToString(v); break;
+                        case "ListBgBlur": ListBgBlur = Math.Max(0, Math.Min(40, Convert.ToInt32(v))); break;
+                        case "ListBgVeil": ListBgVeil = Math.Max(0, Math.Min(255, Convert.ToInt32(v))); break;
+                        case "ListBgInterval": ListBgInterval = Math.Max(0, Math.Min(3600, Convert.ToInt32(v))); break;
+                        case "ListBgOnOpen": ListBgOnOpen = Convert.ToBoolean(v); break;
                         case "FolderGateEnabled": FolderGateEnabled = Convert.ToBoolean(v); break;
                         case "FolderGateMods": FolderGateMods = Convert.ToInt32(v); break;
                         case "PreviewGateEnabled": PreviewGateEnabled = Convert.ToBoolean(v); break;
                         case "PreviewGateMods": PreviewGateMods = Convert.ToInt32(v); break;
                         case "LongPressDelayMs": LongPressDelayMs = Convert.ToInt32(v); break;
                         case "PreviewMuted": PreviewMuted = Convert.ToBoolean(v); break;
+                        case "VideoKeyPAction": VideoKeyPAction = Convert.ToInt32(v); break;
+                        case "VideoKeyJAction": VideoKeyJAction = Convert.ToInt32(v); break;
+                        case "VideoKeyLAction": VideoKeyLAction = Convert.ToInt32(v); break;
+                        case "VideoKeyNAction": VideoKeyNAction = Convert.ToInt32(v); break;
+                        case "VideoKeyLeftBracketAction": VideoKeyLeftBracketAction = Convert.ToInt32(v); break;
+                        case "VideoKeyRightBracketAction": VideoKeyRightBracketAction = Convert.ToInt32(v); break;
+                        case "VideoKeyXAction": VideoKeyXAction = Convert.ToInt32(v); break;
+                        case "VideoEndAction": VideoEndAction = Math.Max(0, Math.Min(3, Convert.ToInt32(v))); break;
                         case "PreviewInfoBar": PreviewInfoBar = Convert.ToBoolean(v); break;
                         case "PreviewInfoBarFontMax": PreviewInfoBarFontMax = (float)Convert.ToDouble(v); break;
                         case "PreviewInfoBarFontName":
@@ -974,6 +1108,9 @@ namespace HoverExplorer
                         case "CardPalettesData": CardPalettesData = Convert.ToString(v); break;
                         case "SortMode": SortMode = Convert.ToString(v); break;
                         case "SortDesc": SortDesc = Convert.ToBoolean(v); break;
+                        case "FolderSortOverrides": ParseDirStringDict(v, FolderSortOverrides); break;
+                        case "FolderIconPreview": ParseDirBoolDict(v, FolderIconPreview); break;
+                        case "IconPreviewShowNames": IconPreviewShowNames = Convert.ToBoolean(v); break;
                         case "ListHeaderFontName": ListHeaderFontName = Convert.ToString(v); break;
                         case "ListHeaderFontSize": ListHeaderFontSize = Convert.ToSingle(v); break;
                         case "ListTitleFontName": ListTitleFontName = Convert.ToString(v); break;
@@ -990,6 +1127,8 @@ namespace HoverExplorer
                         case "ListMetaFontSize": ListMetaFontSize = Convert.ToSingle(v); break;
                         case "ListSourceFontName": ListSourceFontName = Convert.ToString(v); break;
                         case "ListSourceFontSize": ListSourceFontSize = Convert.ToSingle(v); break;
+                        case "ListHintFontName": ListHintFontName = Convert.ToString(v); break;
+                        case "ListHintFontSize": ListHintFontSize = Convert.ToSingle(v); break;
                         case "UiFontName": UiFontName = Convert.ToString(v); break;
                         case "UiFontSize": UiFontSize = Convert.ToSingle(v); break;
                         case "ListFontOverrides": ListFontOverrides = Convert.ToString(v); break;
@@ -1005,6 +1144,13 @@ namespace HoverExplorer
                 // 单位拆分迁移：旧版共用一个 TrigUnit，新配置没有分视图字段时两边都继承
                 if (!data.ContainsKey("TrigUnitList") && !data.ContainsKey("TrigUnitIcon"))
                     TrigUnitList = TrigUnitIcon = TrigUnit;
+                // 收藏面板触发带宽度与文件夹列表分离：旧配置没有独立字段时继承 RowTriggerW
+                if (!data.ContainsKey("EntryRowTriggerW")) EntryRowTriggerW = RowTriggerW;
+                // 旧配置没有参考尺寸：按现有边界推断，保证“贴右边”的设置在运行时仍贴边
+                if (!data.ContainsKey("TrigIconRefW"))
+                    TrigIconRefW = Math.Max(96, Math.Max(TrigIconRight, TrigIconLeft + 1));
+                if (!data.ContainsKey("TrigIconRefH"))
+                    TrigIconRefH = Math.Max(80, Math.Max(TrigIconBottom, TrigIconTop + 1));
                 // 文件对话框场景不再提供开关，旧配置里的 false 也一律纠正为开启
                 DialogEnabled = true;
                 // 旧格式迁移：FavoriteFolders(扁平) → FavoriteGroups(多分组) 首组
@@ -1072,6 +1218,8 @@ namespace HoverExplorer
                 data["TrigUnit"] = TrigUnit;
                 data["TrigUnitList"] = TrigUnitList;
                 data["TrigUnitIcon"] = TrigUnitIcon;
+                data["TrigIconRefW"] = TrigIconRefW;
+                data["TrigIconRefH"] = TrigIconRefH;
                 data["FolderIconTrigger"] = FolderIconTrigger;
                 data["PreviewAudio"] = PreviewAudio;
                 data["PreviewDocument"] = PreviewDocument;
@@ -1100,6 +1248,19 @@ namespace HoverExplorer
                 data["TrayShowHideTray"] = TrayShowHideTray;
                 data["TrayShowAddCard"] = TrayShowAddCard;
                 data["TrayMiddleAction"] = TrayMiddleAction;
+                data["MidClickTriggerAction"] = MidClickTriggerAction;
+                data["MidClickListTitleAction"] = MidClickListTitleAction;
+                data["MidClickListRowAction"] = MidClickListRowAction;
+                data["MidClickPreviewTitleAction"] = MidClickPreviewTitleAction;
+                data["MidClickPreviewAreaAction"] = MidClickPreviewAreaAction;
+                data["MidClickListHeaderAction"] = MidClickListHeaderAction;
+                data["MidHoldTriggerAction"] = MidHoldTriggerAction;
+                data["MidHoldListTitleAction"] = MidHoldListTitleAction;
+                data["MidHoldListHeaderAction"] = MidHoldListHeaderAction;
+                data["MidHoldListRowAction"] = MidHoldListRowAction;
+                data["MidHoldPreviewTitleAction"] = MidHoldPreviewTitleAction;
+                data["MidHoldPreviewAreaAction"] = MidHoldPreviewAreaAction;
+                data["MidHoldDelayMs"] = MidHoldDelayMs;
                 data["HotkeyEnabled"] = HotkeyEnabled;
                 data["HotkeyModifiers"] = HotkeyModifiers;
                 data["HotkeyKey"] = HotkeyKey;
@@ -1127,18 +1288,37 @@ namespace HoverExplorer
                 }
                 data["RecentFolders"] = RecentFolders;
                 data["KeepOnLeave"] = KeepOnLeave;
+                data["EntryListTopMost"] = EntryListTopMost;
+                data["PanelTopMost"] = PanelTopMost;
+                data["SlideIntervalMs"] = SlideIntervalMs;
                 data["RowSwapSides"] = RowSwapSides;
                 data["RowHideBandLine"] = RowHideBandLine;
                 data["StatusFilter"] = StatusFilter;
+                data["FolderFilterState"] = FolderFilterState;
                 data["ShowResourceUsage"] = ShowResourceUsage;
                 data["RowSplitX"] = RowSplitX;
                 data["RowTriggerW"] = RowTriggerW;
+                data["EntryRowTriggerW"] = EntryRowTriggerW;
+                data["EntryColW"] = EntryColW;
+                data["ListBgImage"] = ListBgImage;
+                data["ListBgBlur"] = ListBgBlur;
+                data["ListBgVeil"] = ListBgVeil;
+                data["ListBgInterval"] = ListBgInterval;
+                data["ListBgOnOpen"] = ListBgOnOpen;
                 data["FolderGateEnabled"] = FolderGateEnabled;
                 data["FolderGateMods"] = FolderGateMods;
                 data["PreviewGateEnabled"] = PreviewGateEnabled;
                 data["PreviewGateMods"] = PreviewGateMods;
                 data["LongPressDelayMs"] = LongPressDelayMs;
                 data["PreviewMuted"] = PreviewMuted;
+                data["VideoKeyPAction"] = VideoKeyPAction;
+                data["VideoKeyJAction"] = VideoKeyJAction;
+                data["VideoKeyLAction"] = VideoKeyLAction;
+                data["VideoKeyNAction"] = VideoKeyNAction;
+                data["VideoKeyLeftBracketAction"] = VideoKeyLeftBracketAction;
+                data["VideoKeyRightBracketAction"] = VideoKeyRightBracketAction;
+                data["VideoKeyXAction"] = VideoKeyXAction;
+                data["VideoEndAction"] = VideoEndAction;
                 data["PreviewInfoBar"] = PreviewInfoBar;
                 data["PreviewInfoBarFontMax"] = PreviewInfoBarFontMax;
                 data["PreviewInfoBarFontName"] = PreviewInfoBarFontName;
@@ -1146,6 +1326,9 @@ namespace HoverExplorer
                 data["ListPalettesData"] = ListPalettesData;
                 data["SortMode"] = SortMode;
                 data["SortDesc"] = SortDesc;
+                data["FolderSortOverrides"] = new Dictionary<string, string>(FolderSortOverrides);
+                data["FolderIconPreview"] = new Dictionary<string, bool>(FolderIconPreview);
+                data["IconPreviewShowNames"] = IconPreviewShowNames;
                 data["ListHeaderFontName"] = ListHeaderFontName;
                 data["ListHeaderFontSize"] = ListHeaderFontSize;
                 data["ListTitleFontName"] = ListTitleFontName;
@@ -1162,6 +1345,8 @@ namespace HoverExplorer
                 data["ListMetaFontSize"] = ListMetaFontSize;
                 data["ListSourceFontName"] = ListSourceFontName;
                 data["ListSourceFontSize"] = ListSourceFontSize;
+                data["ListHintFontName"] = ListHintFontName;
+                data["ListHintFontSize"] = ListHintFontSize;
                 data["UiFontName"] = UiFontName;
                 data["UiFontSize"] = UiFontSize;
                 data["ListFontOverrides"] = ListFontOverrides;
@@ -1191,14 +1376,12 @@ namespace HoverExplorer
                 data["PreviewAudioCollapsed"] = PreviewAudioCollapsed;
                 data["EntryListW"] = EntryListW;
                 data["EntryListH"] = EntryListH;
+                data["BatchRenameW"] = BatchRenameW;
+                data["BatchRenameH"] = BatchRenameH;
 
                 data["WindowCorners"] = WindowCorners;
                 data["EntryRectDelayMs"] = EntryRectDelayMs;
-                data["GroupHoverDelayMs"] = GroupHoverDelayMs;
-                data["EntryGroupTitleExpand"] = EntryGroupTitleExpand;
-                data["DesktopHistoryIcon"] = DesktopHistoryIcon;
-                data["DesktopHistoryIconX"] = DesktopHistoryIconX;
-                data["DesktopHistoryIconY"] = DesktopHistoryIconY;
+                data["CardBadgeHoverDelayMs"] = CardBadgeHoverDelayMs;
                 data["PauseRectDelayMs"] = PauseRectDelayMs;
                 data["PreviewMaxRatio"] = PreviewMaxRatio;
                 data["PanelWidth"] = PanelWidth;
@@ -1233,6 +1416,10 @@ namespace HoverExplorer
             if (gd.ContainsKey("Name")) grp.Name = Convert.ToString(gd["Name"]);
             if (gd.ContainsKey("Color")) grp.Color = Convert.ToString(gd["Color"]);
             if (gd.ContainsKey("Open")) grp.Open = Convert.ToBoolean(gd["Open"]);
+            if (gd.ContainsKey("IconMode")) grp.IconMode = ParseMode(gd["IconMode"]);
+            if (gd.ContainsKey("IconSize")) grp.IconSize = Math.Max(48, Math.Min(180, Convert.ToInt32(gd["IconSize"])));
+            if (gd.ContainsKey("Folder")) grp.Folder = Convert.ToString(gd["Folder"]);
+            if (gd.ContainsKey("FolderCount")) grp.FolderCount = Math.Max(1, Math.Min(200, Convert.ToInt32(gd["FolderCount"])));
             if (gd.ContainsKey("Items"))
             {
                 var al = gd["Items"] as System.Collections.ArrayList;
@@ -1248,7 +1435,45 @@ namespace HoverExplorer
                         if (child != null) grp.Children.Add(child);
                     }
             }
+            if (string.IsNullOrEmpty(grp.Folder)) grp.Folder = InferFolderGroup(grp);
             return grp;
+        }
+
+        // 旧配置没有 Folder 字段：按"组名=父目录名且所有条目都是该目录下的文件"推断文件夹分组，
+        // 让既有分组也能拿到文件夹图标与自动刷新（新建分组会直接写入 Folder，不依赖推断）
+        private static string InferFolderGroup(FavoriteGroup g)
+        {
+            try
+            {
+                if (g == null || g.Items.Count == 0) return "";
+                string dir = null;
+                foreach (var p in g.Items)
+                {
+                    if (string.IsNullOrEmpty(p) || Directory.Exists(p) || !File.Exists(p)) return "";
+                    string d = Path.GetDirectoryName(p);
+                    if (string.IsNullOrEmpty(d)) return "";
+                    if (dir == null) dir = d;
+                    else if (!string.Equals(dir, d, StringComparison.OrdinalIgnoreCase)) return "";
+                }
+                if (!Directory.Exists(dir)) return "";
+                string name = Path.GetFileName(dir.TrimEnd('\\', '/'));
+                return string.Equals(name, g.Name, StringComparison.Ordinal) ? dir : "";
+            }
+            catch { return ""; }
+        }
+
+        // 兼容旧 bool IconMode（true→1 小图标，false→0 列表）；2/3(中/大图标)归一到 1，4=极简
+        private static int ParseMode(object v)
+        {
+            if (v is bool) return (bool)v ? 1 : 0;
+            try
+            {
+                int m = Convert.ToInt32(v);
+                if (m == 1 || m == 2 || m == 3) return 1;
+                if (m == 4) return 4;
+                return 0;
+            }
+            catch { return 0; }
         }
 
         private static Dictionary<string, object> SerializeFavoriteGroup(FavoriteGroup g)
@@ -1260,9 +1485,90 @@ namespace HoverExplorer
                 { "Name", g.Name },
                 { "Color", g.Color },
                 { "Open", g.Open },
+                { "IconMode", g.IconMode },
+                { "IconSize", g.IconSize },
+                { "Folder", g.Folder },
+                { "FolderCount", g.FolderCount },
                 { "Items", g.Items },
                 { "Children", children }
             };
+        }
+
+        internal static string NormalizeDirKey(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            try { return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+            catch { return path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+        }
+
+        // 生效排序：优先该文件夹的独立记忆，否则用全局默认
+        internal static void GetFolderSort(string path, out string mode, out bool desc)
+        {
+            mode = SortMode;
+            desc = SortDesc;
+            string key = NormalizeDirKey(path);
+            string s;
+            if (string.IsNullOrEmpty(key) || !FolderSortOverrides.TryGetValue(key, out s)) return;
+            var parts = (s ?? "").Split('|');
+            if (parts.Length != 2) return;
+            if (parts[0] != "name" && parts[0] != "size" && parts[0] != "date") return;
+            bool d;
+            if (!bool.TryParse(parts[1], out d)) return;
+            mode = parts[0];
+            desc = d;
+        }
+
+        // 只记录与全局默认不同的排序，恢复与默认一致时删掉覆盖
+        internal static void SetFolderSort(string path, string mode, bool desc)
+        {
+            string key = NormalizeDirKey(path);
+            if (string.IsNullOrEmpty(key)) return;
+            if (mode == SortMode && desc == SortDesc) FolderSortOverrides.Remove(key);
+            else FolderSortOverrides[key] = mode + "|" + (desc ? "True" : "False");
+        }
+
+        internal static bool GetIconPreview(string path)
+        {
+            string key = NormalizeDirKey(path);
+            bool on;
+            return !string.IsNullOrEmpty(key) && FolderIconPreview.TryGetValue(key, out on) && on;
+        }
+
+        internal static void SetIconPreview(string path, bool on)
+        {
+            string key = NormalizeDirKey(path);
+            if (string.IsNullOrEmpty(key)) return;
+            if (on) FolderIconPreview[key] = true;
+            else FolderIconPreview.Remove(key);
+        }
+
+        private static void ParseDirStringDict(object v, Dictionary<string, string> target)
+        {
+            var root = v as Dictionary<string, object>;
+            if (root == null) return;
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in root)
+            {
+                string key = NormalizeDirKey(kv.Key);
+                if (!string.IsNullOrEmpty(key)) map[key] = Convert.ToString(kv.Value);
+            }
+            target.Clear();
+            foreach (var kv in map) target[kv.Key] = kv.Value;
+        }
+
+        private static void ParseDirBoolDict(object v, Dictionary<string, bool> target)
+        {
+            var root = v as Dictionary<string, object>;
+            if (root == null) return;
+            var map = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in root)
+            {
+                string key = NormalizeDirKey(kv.Key);
+                bool on;
+                if (!string.IsNullOrEmpty(key) && bool.TryParse(Convert.ToString(kv.Value), out on) && on) map[key] = true;
+            }
+            target.Clear();
+            foreach (var kv in map) target[kv.Key] = kv.Value;
         }
     }
 
@@ -1282,6 +1588,10 @@ namespace HoverExplorer
         public string Name = "";
         public string Color = "#4a7ab5";
         public bool Open = true;                       // 是否展开（折叠状态持久化）
+        public int IconMode = 0;                       // 分组级显示模式：0=列表 1=小图标 2=中图标 3=大图标 4=极简(仅图标)
+        public int IconSize = 0;                       // 分组级小图标尺寸（逻辑像素，0=默认 92；图标上 Ctrl+滚轮调整）
+        public string Folder = "";                     // 文件夹分组：来源文件夹（"作为分组显示"创建，空=普通分组）
+        public int FolderCount = 10;                   // 文件夹分组显示文件数（默认 10，右键分组标题可改）
         public List<string> Items = new List<string>(); // 完整路径
         public List<FavoriteGroup> Children = new List<FavoriteGroup>();
         public FavoriteGroup() { }

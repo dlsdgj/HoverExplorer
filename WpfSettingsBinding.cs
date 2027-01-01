@@ -44,6 +44,12 @@ namespace HoverExplorer.Wpf
         public static string GetDesc(DependencyObject d) { return d.GetValue(DescProperty) as string; }
         public static void SetDesc(DependencyObject d, string v) { d.SetValue(DescProperty, v); }
 
+        // Stepper 单位后缀的 I18n 键（替换 XAML 里写死的后缀，如 " 秒" → " s"）
+        public static readonly DependencyProperty SuffixKeyProperty =
+            DependencyProperty.RegisterAttached("SuffixKey", typeof(string), typeof(Cfg), new PropertyMetadata(null));
+        public static string GetSuffixKey(DependencyObject d) { return d.GetValue(SuffixKeyProperty) as string; }
+        public static void SetSuffixKey(DependencyObject d, string v) { d.SetValue(SuffixKeyProperty, v); }
+
         public static readonly DependencyProperty ActionProperty =
             DependencyProperty.RegisterAttached("Action", typeof(string), typeof(Cfg), new PropertyMetadata(null));
         public static string GetAction(DependencyObject d) { return d.GetValue(ActionProperty) as string; }
@@ -182,7 +188,7 @@ namespace HoverExplorer.Wpf
             {
                 foreach (Entry e in _entries) SetControl(e.D, e.Key, e.Scale, e.Mode);
                 RefreshDisplays();
-                SyncAreaSwatch(_areaSwatch);
+                SyncAreaSwatch(_areaSwatch, Config.EntryRectColor);
             }
             finally { _loading = false; }
         }
@@ -237,6 +243,8 @@ namespace HoverExplorer.Wpf
                 case "VizNotNone": return Config.WaveformEnabled || Config.SpectrumEnabled;
                 case "VizNotWave": return !Config.WaveformEnabled;
                 case "VizNotSpec": return !(!Config.WaveformEnabled && Config.SpectrumEnabled);
+                case "BgImgOn": return !string.IsNullOrEmpty(Config.ListBgImage) && (File.Exists(Config.ListBgImage) || Directory.Exists(Config.ListBgImage));
+                case "BgImgFolderOn": return !string.IsNullOrEmpty(Config.ListBgImage) && Directory.Exists(Config.ListBgImage);
                 case "SegFolder": return !_hoverSegFile;
                 case "SegFile": return _hoverSegFile;
                 case "HotkeyOn": return Config.HotkeyEnabled;
@@ -271,6 +279,13 @@ namespace HoverExplorer.Wpf
             string desc = GetDesc(d);
             if (!string.IsNullOrEmpty(desc)) ApplyText(d, I18n.T(desc), true);
 
+            string suffixKey = GetSuffixKey(d);
+            if (!string.IsNullOrEmpty(suffixKey))
+            {
+                Stepper sfxStepper = d as Stepper;
+                if (sfxStepper != null) sfxStepper.Suffix = " " + I18n.T(suffixKey);
+            }
+
             string key = GetKey(d);
             if (!string.IsNullOrEmpty(key)) Bind(d, key);
 
@@ -302,7 +317,7 @@ namespace HoverExplorer.Wpf
                 else if (fe.Name == "ListSchemeCombo") FillListSchemes(fe as ComboBox);
                 else if (fe.Name == "CardSchemeCombo") FillCardSchemes(fe as ComboBox);
                 else if (fe.Name == "QrBox") FillQr(fe as Border);
-                else if (fe.Name == "AreaColorSwatch") { _areaSwatch = fe as Border; SyncAreaSwatch(_areaSwatch); }
+                else if (fe.Name == "AreaColorSwatch") { _areaSwatch = fe as Border; SyncAreaSwatch(_areaSwatch, Config.EntryRectColor); }
             }
 
             // ComboBoxItem 是逻辑子项，关闭状态下不一定在视觉树里
@@ -331,10 +346,9 @@ namespace HoverExplorer.Wpf
 
         // 触发区色块：显示与桌面指示层相同的 ARGB（RGB 取配置色、alpha 作为叠加透明度），
         // 而不是 XAML 里写死的示例色；点击换色后由 AreaAction 同步刷新。
-        private static void SyncAreaSwatch(Border bd)
+        private static void SyncAreaSwatch(Border bd, int argb)
         {
             if (bd == null) return;
-            int argb = Config.EntryRectColor;
             bd.Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(
                 (byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb));
         }
@@ -442,6 +456,15 @@ namespace HoverExplorer.Wpf
                     int idx = cb.Items.IndexOf(ToStr(v));
                     cb.SelectedIndex = idx >= 0 ? idx : 0;
                 }
+                else if (mode == "VideoActions")
+                {
+                    string[] actionKeys = { "vid_act_none", "vid_act_toggle", "vid_act_rewind", "vid_act_forward",
+                        "vid_act_mute", "vid_act_speed_down", "vid_act_speed_up", "vid_act_close" };
+                    cb.Items.Clear();
+                    foreach (string k in actionKeys) cb.Items.Add(I18n.T(k));
+                    int ai = ToInt(v);
+                    cb.SelectedIndex = ai >= 0 && ai < actionKeys.Length ? ai : 0;
+                }
                 else cb.SelectedIndex = ToInt(v);
                 return;
             }
@@ -449,6 +472,8 @@ namespace HoverExplorer.Wpf
             if (tb != null) { tb.Text = ToStr(v); return; }
             Stepper st = d as Stepper;
             if (st != null) { st.Value = ToDbl(v) * scale; return; }
+            Slider sl = d as Slider;
+            if (sl != null) { sl.Value = ToDbl(v) * scale; return; }
             ColorRow cr = d as ColorRow;
             if (cr != null) { cr.Text = ToStr(v); return; }
         }
@@ -520,6 +545,20 @@ namespace HoverExplorer.Wpf
                 entry.Handler = h;
                 return;
             }
+            Slider sl = d as Slider;
+            if (sl != null)
+            {
+                DependencyPropertyDescriptor dp = DependencyPropertyDescriptor.FromProperty(Slider.ValueProperty, typeof(Slider));
+                EventHandler h = delegate
+                {
+                    if (_loading || !IsActive(entry)) return;
+                    Commit(key, sl.Value / scale);
+                };
+                dp.AddValueChanged(sl, h);
+                entry.Descriptor = dp;
+                entry.Handler = h;
+                return;
+            }
             ColorRow cr = d as ColorRow;
             if (cr != null)
             {
@@ -539,6 +578,9 @@ namespace HoverExplorer.Wpf
             {
                 Write(key, v);
                 RefreshDisplays();
+                // 列表背景图参数变化即时生效：刷新所有开着列表面板的重绘
+                // （模糊度缓存键含 blur 值会自动重建；遮罩浓度在绘制时叠加，无需清缓存）
+                if (key == "ListBgBlur" || key == "ListBgVeil") Program.RefreshBgPanels();
             }
             catch (Exception ex)
             {
@@ -676,7 +718,6 @@ namespace HoverExplorer.Wpf
                         Config.RefreshSortLabels();
                         Config.Save();
                         Program.RebuildTrayMenu();
-                        Program.UpdateDesktopHistoryIcon();
                         Application.Current.Dispatcher.BeginInvoke(new Action(delegate { WpfSettingsWindow.Rebuild(); }));
                         return;
                     }
@@ -720,6 +761,12 @@ namespace HoverExplorer.Wpf
                 return;
             }
             Program.ApplySettingsLive(IsHotkey(key), NeedsPanels(key));
+            if (key == "ListBgImage")
+            {
+                HoverExplorer.ListBgPainter.Invalidate();
+                RefreshShowIfs();
+            }
+            if (key == "ListBgInterval") Program.ResetBgAutoTimer();
             if (key.StartsWith("List") && key.IndexOf("Font") >= 0) Program.RefreshAllPanels();
         }
 
@@ -747,7 +794,9 @@ namespace HoverExplorer.Wpf
                 case "SortIndex":
                 case "RowSwapSides":
                 case "RowHideBandLine":
-                case "StatusFilter": return true;
+                case "StatusFilter":
+                case "ListBgImage":
+                case "ListBgBlur": return true;
             }
             return false;
         }
@@ -895,11 +944,14 @@ namespace HoverExplorer.Wpf
             {
                 string k = GetKey(cr);
                 if (string.IsNullOrEmpty(k) || !k.StartsWith("pal:")) continue;
+                string key = k.Substring(4);
+                // 只写有视觉元素的 key，避免 drop/ac/acfg/sb/hdbg/canvas 等无效项进入方案
+                if (Array.IndexOf(ListPaletteKeys, key) < 0) continue;
                 string hex = ColorHex(cr.Text);
                 if (hex == null) continue;
-                sb.Append(k.Substring(4)).Append('=').Append(hex).Append('\n');
+                sb.Append(key).Append('=').Append(hex).Append('\n');
             }
-            Config.ListPalette = sb.ToString();
+            Config.UpdateCurrentPaletteScheme(sb.ToString());
             Config.ApplyListPalette();
             Config.Save();
             Program.RefreshAllPanels();
@@ -961,7 +1013,7 @@ namespace HoverExplorer.Wpf
             rows.Add(new TrayRow(I18n.T("tray_show_orig"), "TrayShowOrigSize", "PreviewOriginalSize"));
             rows.Add(new TrayRow(I18n.T("tray_show_debuglog"), "TrayShowDebugLog", "DebugLog"));
             rows.Add(new TrayRow(I18n.T("tray_show_hidetooltip"), "TrayShowHideTooltip", "HideTooltip"));
-            rows.Add(new TrayRow(I18n.T("tray_show_buttontips"), "TrayShowButtonTips", "ShowTips"));
+            // “按钮提示”移到「文件夹预览 → 自定义颜色 → 底部提示文字」处设置
             rows.Add(new TrayRow(I18n.T("tray_show_autostart"), "TrayShowAutostart", "__autostart__"));
             rows.Add(new TrayRow(I18n.T("tray_show_hidetray"), "TrayShowHideTray", "HideTrayIcon"));
             rows.Add(new TrayRow(I18n.T("tray_show_addcard"), "TrayShowAddCard", null));
@@ -1143,6 +1195,7 @@ namespace HoverExplorer.Wpf
                 case "palette": PaletteAction(p); return;
                 case "card": CardAction(p); return;
                 case "gen": GeneratorLinks.Open(p.Length > 1 ? p[1] : "list"); return;
+                case "bgimg": BgImgAction(p); return;
                 case "tray": TrayBrowse(); return;
                 case "mp3fixer": Mp3Fixer(); return;
                 case "wechat":
@@ -1224,16 +1277,16 @@ namespace HoverExplorer.Wpf
         private static void AreaAction(string[] p)
         {
             if (p.Length < 2) return;
-            if (p[1] == "clear")
+            string op = p[1];
+            if (op == "clear")
             {
                 Config.EntryRectX = Config.EntryRectY = Config.EntryRectW = Config.EntryRectH = 0;
-                Program.UpdateEntryIndicator();
                 Program.ApplySettingsLive(false, false);
                 Config.Save();
                 RefreshDisplays();
                 return;
             }
-            if (p[1] == "color")
+            if (op == "color")
             {
                 int[] colors = { 0x283B8EEA, 0x28EA8E3B, 0x28EA3B8E, 0x28EACB3B, 0x283B8EEA };
                 int cur = Config.EntryRectColor;
@@ -1241,12 +1294,12 @@ namespace HoverExplorer.Wpf
                 for (int i = 0; i < colors.Length - 1; i++) if (colors[i] == cur) { next = colors[i + 1]; break; }
                 Config.EntryRectColor = next;
                 Program.UpdateEntryIndicator();
+                SyncAreaSwatch(_areaSwatch, next);
                 Program.ApplySettingsLive(false, false);
-                SyncAreaSwatch(_areaSwatch);   // 色块同步显示桌面触发区刚切换到的实际颜色
                 RefreshDisplays();
                 return;
             }
-            if (p[1] == "pick")
+            if (op == "pick")
             {
                 using (AreaPickForm pick = new AreaPickForm(delegate(System.Drawing.Rectangle r)
                 {
@@ -1354,7 +1407,7 @@ namespace HoverExplorer.Wpf
         // ---- 列表配色方案 ----
 
         // 清理后仍有效的键（drop / ac / acfg / sb / hdbg 已不再有对应视觉元素）
-        private static readonly string[] ListPaletteKeys = { "bg", "zb", "fg", "mu", "hv", "sel", "selfg", "bar", "bd", "btnhv" };
+        private static readonly string[] ListPaletteKeys = { "bg", "zb", "hv", "sel", "selfg", "fg", "mu", "hint", "hintmeta", "hintbg", "bar", "bd" };
         private static readonly string[] CardPaletteKeys = { "bg", "fg", "badge_bg", "badge_fg", "strip", "strip_w", "font", "font_size", "radius" };
 
         // 批量导入格式：一套方案一段，空行分段；段首可用 # 名称 / [名称] / name=名称 命名。
@@ -1490,7 +1543,9 @@ namespace HoverExplorer.Wpf
                 case "selfg": return Config.ListSelFg;
                 case "bar": return Config.ListBar;
                 case "bd": return Config.ListBd;
-                case "btnhv": return Config.ListBtnHv;
+                case "hint": return Config.ListHint;
+                case "hintbg": return Config.ListHintBg;
+                case "hintmeta": return Config.ListHintMeta;
                 default: return Config.ListBg;
             }
         }
@@ -1584,7 +1639,6 @@ namespace HoverExplorer.Wpf
                         Config.ListPalettesData = SerializeSchemes(all);
                         Config.Save();
                         ReloadListSchemes();
-                        System.Windows.MessageBox.Show(I18n.T("hotkey_saved"), I18n.T("settings"));
                         return;
                     }
                 case "del":
@@ -1635,11 +1689,11 @@ namespace HoverExplorer.Wpf
                 System.Drawing.Color hv = Mix(baseC, System.Drawing.Color.White, 0.68);
                 System.Drawing.Color sel = Mix(baseC, System.Drawing.Color.Black, 0.25);
                 System.Drawing.Color bd = Mix(baseC, System.Drawing.Color.Black, 0.12);
+                // 只写有视觉元素的 key，与 ListPaletteKeys 保持一致
                 Config.ListPalette =
                     "bg=" + HexOf(bg) + "\nzb=" + HexOf(zb) + "\nfg=" + HexOf(fg) + "\nmu=" + HexOf(mu) +
                     "\nhv=" + HexOf(hv) + "\nsel=" + HexOf(sel) + "\nselfg=FFFFFF\nbar=" + HexOf(hv) +
-                    "\ndrop=" + HexOf(sel) + "\nac=" + HexOf(sel) + "\nacfg=FFFFFF\nbd=" + HexOf(bd) +
-                    "\nsb=" + HexOf(bd) + "\nhdbg=" + HexOf(zb) + "\nbtnhv=" + HexOf(hv) + "\ncanvas=" + HexOf(bg) + "\n";
+                    "\nbd=" + HexOf(bd) + "\nhint=" + HexOf(fg) + "\nhintbg=" + HexOf(zb) + "\nhintmeta=" + HexOf(mu) + "\n";
                 Config.ApplyListPalette(); Config.Save(); Program.RefreshAllPanels(); Refresh();
             }
             catch { }
@@ -1726,6 +1780,41 @@ namespace HoverExplorer.Wpf
                 TextBox tb = FindKeyTextBox("TrayIconPath");
                 if (tb != null) tb.Text = ofd.FileName;
                 Write("TrayIconPath", ofd.FileName);
+            }
+        }
+
+        private static void BgImgAction(string[] p)
+        {
+            if (p.Length < 2) return;
+            if (p[1] == "pick")
+            {
+                using (System.Windows.Forms.OpenFileDialog ofd = new System.Windows.Forms.OpenFileDialog())
+                {
+                    ofd.Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp|所有文件|*.*";
+                    if (ofd.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
+                    TextBox tb = FindKeyTextBox("ListBgImage");
+                    if (tb != null) tb.Text = ofd.FileName;
+                    Write("ListBgImage", ofd.FileName);
+                }
+            }
+            else if (p[1] == "pickdir")
+            {
+                using (System.Windows.Forms.FolderBrowserDialog fbd = new System.Windows.Forms.FolderBrowserDialog())
+                {
+                    fbd.Description = I18n.T("list_bg_pickdir");
+                    fbd.SelectedPath = Directory.Exists(Config.ListBgImage) ? Config.ListBgImage : "";
+                    if (fbd.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
+                    TextBox tb = FindKeyTextBox("ListBgImage");
+                    if (tb != null) tb.Text = fbd.SelectedPath;
+                    Write("ListBgImage", fbd.SelectedPath);
+                }
+            }
+            else if (p[1] == "clear")
+            {
+                TextBox tb = FindKeyTextBox("ListBgImage");
+                if (tb != null) tb.Text = "";
+                Write("ListBgImage", "");
+                RefreshShowIfs();
             }
         }
 

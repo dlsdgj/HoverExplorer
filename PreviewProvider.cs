@@ -200,6 +200,34 @@ namespace HoverExplorer
             return new PreviewResult { Kind = PreviewResult.KindEnum.Image, Image = bmp };
         }
 
+        // 纯解码（不做分类开关与缩放限制）：GDI+ → WIC → ffmpeg 三级回落，失败返回 null。
+        // 幻灯片浏览等 UI 直接取原图，按窗口自行缩放
+        internal static Image DecodeImageFull(string full)
+        {
+            if (string.IsNullOrEmpty(full) || !File.Exists(full)) return null;
+            string ext = Path.GetExtension(full).ToLowerInvariant();
+            if (ext == ".ico")
+            {
+                var ico = LoadViaWic(full);
+                if (ico != null) return ico;
+                try { using (var icon = new Icon(full)) return icon.ToBitmap(); } catch { return null; }
+            }
+            try
+            {
+                var img = Image.FromFile(full);
+                if ((ext == ".tiff" || ext == ".tif") && img.FrameDimensionsList.Length > 0)
+                {
+                    var dim = new FrameDimension(img.FrameDimensionsList[0]);
+                    img.SelectActiveFrame(dim, 0);
+                }
+                return img;
+            }
+            catch { }
+            var wic = LoadViaWic(full);
+            if (wic != null) return wic;
+            return LoadViaFfmpeg(full);
+        }
+
         // ===== 视频/音频：WPF MediaElement 播放器（零部署，Media Foundation 解码）=====
         private static PreviewResult GenVideo(string full)
         {
@@ -252,7 +280,7 @@ namespace HoverExplorer
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Config.BG);
-                g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                TextPaint.Begin(g);
                 var sample = "The quick brown fox jumps over the lazy dog";
                 var sample2 = "天地玄黄 宇宙洪荒 0123456789";
                 var sizes = new[] { 22f, 16f, 12f, 9f };
@@ -278,6 +306,24 @@ namespace HoverExplorer
             return new PreviewResult { Kind = PreviewResult.KindEnum.Image, Image = bmp };
         }
 
+        // ZipFile.OpenRead 内部用 FileShare.Read，会拒绝已持有写句柄的其他程序（Excel/WPS 打开文件时）；
+        // 预览只读，改用宽松共享，避免文件被默认程序打开后报“无法提取文本”
+        private static ZipArchive OpenZipShared(string full)
+        {
+            FileStream fs = null;
+            try
+            {
+                fs = new FileStream(full, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                return new ZipArchive(fs, ZipArchiveMode.Read);
+            }
+            catch
+            {
+                if (fs != null) fs.Dispose();
+                throw;
+            }
+        }
+
         // ===== Office 文档文本提取（.docx/.xlsx/.pptx，zip+xml） =====
         private static PreviewResult GenOffice(string full, string ext)
         {
@@ -285,7 +331,7 @@ namespace HoverExplorer
             const int MaxChars = 8000;
             try
             {
-                using (var za = ZipFile.OpenRead(full))
+                using (var za = OpenZipShared(full))
                 {
                     if (ext == ".docx")
                     {
@@ -442,7 +488,7 @@ namespace HoverExplorer
         {
             var sb = new StringBuilder();
             int total;
-            using (var za = ZipFile.OpenRead(full))
+            using (var za = OpenZipShared(full))
             {
                 total = za.Entries.Count;
                 int n = 0;
@@ -640,7 +686,7 @@ namespace HoverExplorer
             var sb = new StringBuilder();
             try
             {
-                using (var za = ZipFile.OpenRead(full))
+                using (var za = OpenZipShared(full))
                 {
                     var opfEntry = za.Entries.FirstOrDefault(e => e.FullName.EndsWith(".opf", StringComparison.OrdinalIgnoreCase));
                     if (opfEntry != null)
@@ -764,7 +810,7 @@ namespace HoverExplorer
         private static PreviewResult GenText(string full)
         {
             var lines = new List<string>();
-            using (var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             using (var sr = new StreamReader(fs, Encoding.UTF8, true))
             {
                 for (int i = 0; i < 200; i++)

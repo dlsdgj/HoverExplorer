@@ -98,6 +98,33 @@ namespace HoverExplorer
             return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, rel.Replace('/', Path.DirectorySeparatorChar));
         }
 
+        private static readonly Regex RefRegex = new Regex(@"!\[[^\]]*\]\(([^)]+)\)", RegexOptions.Compiled);
+
+        // 链接条目 md 备注里首张本地图片引用 ![](link_assets/xxx.png) 的绝对路径：
+        // 图标模式 tile 复用该图片作为链接图标（与 WinUI EntryVm.FindLinkIconPath 同规则）
+        internal static string FirstRefPath(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return null;
+            string dir = DirFull, prefix = Dir + "/";
+            foreach (Match m in RefRegex.Matches(raw))
+            {
+                string p = m.Groups[1].Value.Trim();
+                if (p.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    || p.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) continue;
+                p = p.Replace('\\', '/');
+                if (p.IndexOf('/') < 0) p = prefix + p;
+                string name;
+                if (p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    name = p.Substring(prefix.Length);
+                else if (p.IndexOf('/') >= 0) continue;
+                else name = p;
+                if (name.Length == 0 || name.IndexOf('/') >= 0) continue;
+                string full = Path.Combine(dir, name);
+                if (File.Exists(full)) return full;
+            }
+            return null;
+        }
+
         // 收集所有条目里被引用的 link_assets 文件名
         internal static HashSet<string> CollectRefs(IEnumerable<string> entries)
         {

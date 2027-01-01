@@ -32,6 +32,9 @@ namespace HoverExplorer
             return _activeDir;
         }
 
+        // 供 ExplorerUia 的条目快照做缓存键：同一窗口 + 同一活动目录的可见条目矩形才能复用
+        internal static string CurrentActiveDir(IntPtr hwnd) { return GetActiveExplorerDir(hwnd); }
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
 
@@ -168,13 +171,9 @@ namespace HoverExplorer
             if (explorerHwnd == IntPtr.Zero) return null;
             string activeDir = GetActiveExplorerDir(explorerHwnd);
 
-            // miss 节流：Win11 新版 Explorer 的 UIA 全量检测一次 130-500ms（44 条目的
-            // FindAll+逐条矩形），鼠标移动时每 tick 都 miss 都全量跑 → UI 线程饱和
-            // （实测 tick slow 527ms，关闭逻辑被饿死、置顶窗僵死）。上次未命中且还在
-            // 节流窗口内 → 直接判空；悬停延时本来 ≥150ms，感知无损。force（空格预览）绕过
-            if (!force && _missHwnd == explorerHwnd && (DateTime.UtcNow - _missAt).TotalMilliseconds < 250)
-                return null;
-
+            // 先查静止/命中缓存，再判 miss 节流：否则从空白移到刚命中过的条目时，
+            // 上一条 miss 的 250ms 节流会把缓存命中也一并挡掉 → "延时 0 秒"仍迟滞，
+            // 而缓存命中本身是微秒级、不碰 UIA，放行无损。
             if (!force && _stillHwnd == explorerHwnd && mx == _stillX && my == _stillY
                 && string.Equals(_stillDir, activeDir, StringComparison.OrdinalIgnoreCase)
                 && (DateTime.UtcNow - _stillAt).TotalMilliseconds < 250)
@@ -195,10 +194,18 @@ namespace HoverExplorer
                 }
             }
 
+            // miss 节流：Win11 新版 Explorer 的 UIA 全量检测一次 130-500ms（44 条目的
+            // FindAll+逐条矩形），鼠标移动时每 tick 都 miss 都全量跑 → UI 线程饱和
+            // （实测 tick slow 527ms，关闭逻辑被饿死、置顶窗僵死）。上次未命中且还在
+            // 节流窗口内 → 直接判空；force（空格预览）绕过。
+            if (!force && _missHwnd == explorerHwnd && (DateTime.UtcNow - _missAt).TotalMilliseconds < 250)
+                return null;
+
             string result = null;
             rect = System.Drawing.Rectangle.Empty;
             isDir = false;
-            string name = ExplorerUia.DetectHoverItemCore(mx, my, explorerHwnd, out rect);
+            bool stationary = mx == _stillX && my == _stillY;
+            string name = ExplorerUia.DetectHoverItemCore(mx, my, explorerHwnd, out rect, stationary);
             if (name == null)
             {
                 string navPath = DetectNavPaneFolder(explorerHwnd, mx, my);

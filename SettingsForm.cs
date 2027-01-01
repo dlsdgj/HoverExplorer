@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -91,7 +91,6 @@ namespace HoverExplorer
         private ToggleSwitch _trayShowOrigToggle;
         private ToggleSwitch _trayShowDebugLogToggle;
         private ToggleSwitch _trayShowHideTooltipToggle;
-        private ToggleSwitch _trayShowButtonTipsToggle;
         private ToggleSwitch _trayShowAutostartToggle;
         private HotkeyPill _hoverPill;
         private HotkeyPill _cardPill;
@@ -1669,11 +1668,7 @@ namespace HoverExplorer
             enableHideTooltip.Toggled += (s, e) => { Config.HideTooltip = enableHideTooltip.On; Config.Save(); Program.RebuildTrayMenu(); };
             addListRow(I18n.T("tray_show_hidetooltip"), _trayShowHideTooltipToggle, enableHideTooltip, I18n.T("tray_hidetooltip_desc"));
 
-            _trayShowButtonTipsToggle = new ToggleSwitch { On = Config.TrayShowButtonTips };
-            _trayShowButtonTipsToggle.Toggled += (s, e) => { Config.TrayShowButtonTips = _trayShowButtonTipsToggle.On; Config.Save(); Program.RebuildTrayMenu(); };
-            var enableButtonTips = new ToggleSwitch { On = Config.ShowTips };
-            enableButtonTips.Toggled += (s, e) => { Config.ShowTips = enableButtonTips.On; Config.Save(); Program.RebuildTrayMenu(); Tips.ApplyConfig(); Program.RefreshAllPanels(); };
-            addListRow(I18n.T("tray_show_buttontips"), _trayShowButtonTipsToggle, enableButtonTips, null);
+            // “按钮提示”开关已移到「自定义颜色 → 底部提示文字」处，托盘管理不再列出
 
             _trayShowAutostartToggle = new ToggleSwitch { On = Config.TrayShowAutostart };
             _trayShowAutostartToggle.Toggled += (s, e) => { Config.TrayShowAutostart = _trayShowAutostartToggle.On; Config.Save(); Program.RebuildTrayMenu(); };
@@ -3974,7 +3969,7 @@ namespace HoverExplorer
             {
                 var g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;   // 文字抗锯齿（ClearType），否则预览字体有明显锯齿
+                TextPaint.Begin(g);   // 文字抗锯齿，否则预览字体有明显锯齿
                 int w = Width, h = Height;
                 // 卡片底：列表画布色 + 圆角描边，后续条带都裁进圆角内
                 using (var path = _fnRoundRect(0.5f, 0.5f, w - 1, h - 1, 4))
@@ -4098,7 +4093,7 @@ namespace HoverExplorer
                 if (pal == null) return;
                 var g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;   // 文字抗锯齿（ClearType），否则预览字体有明显锯齿
+                TextPaint.Begin(g);   // 文字抗锯齿，否则预览字体有明显锯齿
 
                 using (var fN = new Font(pal.FontName, pal.FontSize))
                 using (var fB = new Font(pal.FontName, Math.Max(6f, pal.FontSize - 1f), FontStyle.Bold))

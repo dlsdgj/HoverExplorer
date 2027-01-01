@@ -31,6 +31,8 @@ namespace HoverExplorer
 
         private Point _dragStart, _formStart;
         private bool _moved, _hover, _dropHighlight;
+        private bool _fileDragArmed;   // Ctrl+拖动 = 拖出卡片路径（与预览窗口一致），非移动窗口
+        private Point _fileDragPt;
         private int ShadowPad { get { return Dpi.S(2); } }   // 自绘阴影宽度（右下偏移，跟着圆角走）
 
         // 标签带配色：来自 CardPalettes（与面板主题 Config.Theme 无关，滚轮切换）
@@ -104,6 +106,16 @@ namespace HoverExplorer
             {
                 if (e.Button == MouseButtons.Left)
                 {
+                    // Ctrl+左键：武装拖出文件（文件路径副本），越过阈值后进模态 DoDragDrop，
+                    // 与预览窗口 Ctrl+拖头部一致；此时不 Capture、不走窗口移动
+                    if ((ModifierKeys & Keys.Control) != 0 && _isFile &&
+                        (File.Exists(_path) || Directory.Exists(_path)))
+                    {
+                        _fileDragArmed = true;
+                        _fileDragPt = Cursor.Position;
+                        return;
+                    }
+                    _fileDragArmed = false;
                     _dragStart = Cursor.Position; _formStart = Location; _moved = false;
                     if (_badgeRect.Contains(e.Location)) _badgeDown = true;
                     else Capture = true;
@@ -118,6 +130,20 @@ namespace HoverExplorer
             };
             MouseMove += (s, e) =>
             {
+                // Ctrl 拖出文件：越过阈值进模态 DoDragDrop；ExtDragActive 冻结期间预览窗关闭
+                if (_fileDragArmed && _isFile && e.Button == MouseButtons.Left)
+                {
+                    var p = Cursor.Position;
+                    if (Math.Abs(p.X - _fileDragPt.X) + Math.Abs(p.Y - _fileDragPt.Y) > 3)
+                    {
+                        _fileDragArmed = false;
+                        PreviewForm.ExtDragActive = true;
+                        try { DoDragDrop(new DataObject(DataFormats.FileDrop, new[] { _path }), DragDropEffects.Copy | DragDropEffects.Move); }
+                        catch { }
+                        PreviewForm.ExtDragActive = false;
+                    }
+                    return;
+                }
                 // 徽标悬停跟踪
                 bool inBadge = _badgeRect.Contains(e.Location);
                 if (inBadge != _badgeHover)
@@ -141,6 +167,7 @@ namespace HoverExplorer
             MouseUp += (s, e) =>
             {
                 if (Capture) Capture = false;
+                _fileDragArmed = false;
                 if (e.Button == MouseButtons.Left)
                 {
                     if (_badgeDown && !_moved && _badgeRect.Contains(e.Location))
@@ -399,11 +426,8 @@ namespace HoverExplorer
             // 之前只靠 FormClosing 里的 _textDirty 分支，点击「保存」并不存在（按钮未显示），
             // 且 Pinned 预览被解除引用时不触发 FormClosing → 文字丢失。
             _textPreview.TextCardCommit = _fnCommitTextCardEdit;
-            // 位置：卡片下方，工作区内钳制
-            var wa = Screen.GetWorkingArea(new Rectangle(Location, Size));
-            int px = Math.Min(Right + 4, wa.Right - w - 8);
-            int py = Math.Min(Bottom + 6, wa.Bottom - h - 8);
-            _textPreview.Location = new Point(Math.Max(px, wa.Left + 4), Math.Max(py, wa.Top + 4));
+            // 位置：贴卡片右侧（放不下翻左侧），不覆盖卡片本体
+            Program.PositionBesideCard(_textPreview, this);
             _textPreview.FormClosing += (s, e) => { if (_textDirty) _fnCommitTextCardEdit(); };
             _textPreview.Show();
             // 轮询关闭（与文件预览的纯几何行为一致）：鼠标离开 卡片∪预览 400ms → 关，
@@ -456,7 +480,7 @@ namespace HoverExplorer
             _textPreview = null;
         }
 
-        // 徽章悬停动作调度：文件夹 400ms 弹列表；可预览文件 800ms 弹预览
+        // 徽章悬停动作调度：文件夹按设置延时弹列表；可预览文件在此基础上再 +400ms 弹预览
         private void _fnScheduleBadgeAction()
         {
             if (_badgeTimer == null)
@@ -470,7 +494,7 @@ namespace HoverExplorer
                     else if (_isFile && PreviewProvider.CanPreview(_path)) _fnShowFilePreview();
                 };
             }
-            _badgeTimer.Interval = _isDir ? 400 : 800;
+            _badgeTimer.Interval = Math.Max(50, Config.CardBadgeHoverDelayMs) + (_isDir ? 0 : 400);
             _badgeTimer.Stop();
             _badgeTimer.Start();
         }
@@ -715,7 +739,7 @@ namespace HoverExplorer
                 // ClearTypeGridFit：文字按子像素与卡片底色混合，笔画锐利（灰阶 AA 在
                 // 分层窗口浅色文字上发虚呈锯齿感）；文字始终落在已填充的卡片底色上，
                 // 不会在透明区产生彩色边缘
-                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                TextPaint.Begin(g);
                 // 圆角抗锯齿。此前关掉是因为旧推送链路(GetHbitmap)会把半透明边缘像素
                 // 合成出白边，只能牺牲平滑换干净；改 CreateDIBSection 预乘直推后
                 // 边缘像素按 alpha 正确合成，白边不复存在，可以放心开 AA

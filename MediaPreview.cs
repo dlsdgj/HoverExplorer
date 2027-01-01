@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 using MediaElement = System.Windows.Controls.MediaElement;
 using MediaState = System.Windows.Controls.MediaState;
@@ -49,7 +51,7 @@ internal static class MediaPreview
     }
 
     // ===== 倍速 =====
-    internal static readonly double[] SpeedSteps = { 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0 };
+    internal static readonly double[] SpeedSteps = { 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 5.0 };
     // 音频卡片原型 V4：8 档（无 1.75）
     internal static readonly double[] AudioSpeedSteps = { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0 };
 
@@ -223,7 +225,7 @@ internal static class MediaPreview
         {
             var g = e.Graphics;
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            TextPaint.Begin(g);
             int n = Steps.Length;
             Color ac = AccentColor ?? MMu;   // 倍速当前档/气泡用次要文字色（深色模式下清晰可见）
             Color mu = MutedColor ?? MMu;
@@ -271,8 +273,15 @@ internal static class MediaPreview
                     int bw = (int)bs.Width + 8, bh = (int)bs.Height + 2;
                     int bx = Math.Max(0, Math.Min(Width - bw, cx - bw / 2));
                     int by = Math.Max(0, cy - gh / 2 - bh - 6);
-                    using (var br = new SolidBrush(ac)) g.FillRectangle(br, bx, by, bw, bh);
-                    g.DrawString(bubble, _bubbleFont, Brushes.White, bx + 4, by + 1);
+                    // 与进度条悬停气泡同一套配色（MBg 底 / MBd 边 / MFg 字）；
+                    // 深色方案下旧写法 ac(浅色) 底 + 白字会变成"白底白字"看不清
+                    using (var br = new SolidBrush(MBg)) g.FillRectangle(br, bx, by, bw, bh);
+                    using (var pen = new Pen(MBd)) g.DrawRectangle(pen, bx, by, bw - 1, bh - 1);
+                    using (var fg = new SolidBrush(MFg))
+                    {
+                        var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                        g.DrawString(bubble, _bubbleFont, fg, new RectangleF(bx, by, bw, bh), sf);
+                    }
                 }
             }
         }
@@ -659,41 +668,10 @@ internal static class MediaPreview
         {
             // 音频优先走 ffmpeg + atempo（保调倍速）：检测到 ffmpeg 就用，
             // 没检测到回退 MCI/WPF（倍速会变音调）
-            if (!isVideo && FfmpegTools.FindFfmpeg() != null)
+            if (!isVideo)
             {
-                try
-                {
-                    var ff = new FfmpegAudioSession(path);
-                    if (!ff.HasFailed)
-                    {
-                        var mp = new WinControl { Size = new Size(w, h) };
-                        mp.Tag = ff;
-                        mp.Disposed += delegate { ff.Close(); };
-                        return mp;
-                    }
-                    ff.Close();
-                }
-                catch { }
-            }
-            // 真 MP3 走 MCI：无索引 MP3 的 Media Foundation 打开要全文件扫描求时长（大文件数秒），
-            // MCI 只读头部毫秒级打开。魔数检测过滤"假 MP3"（油管 DASH 流改扩展名，MCI 必败）；
-            // MCI 打开失败时仍回退 MediaElement
-            if (!isVideo && string.Equals(System.IO.Path.GetExtension(path), ".mp3", StringComparison.OrdinalIgnoreCase)
-                && IsRealMp3(path))
-            {
-                try
-                {
-                    var mci = new MciAudioSession(path);
-                    if (!mci.HasFailed)
-                    {
-                        var mp = new WinControl { Size = new Size(w, h) };
-                        mp.Tag = mci;
-                        mp.Disposed += delegate { mci.Close(); };
-                        return mp;
-                    }
-                    mci.Close();
-                }
-                catch { }
+                var fast = TryBuildFastAudioPlayer(path, w, h);
+                if (fast != null) return fast;
             }
             var panel = new WinPanel { Size = new DrawingSize(w, h), BackColor = Config.BG };
             var session = new MediaSession(path, isVideo);
@@ -713,7 +691,7 @@ internal static class MediaPreview
             panel.BackColor = Color.FromArgb(0x15, 0x13, 0x10);
             try { host.BackColor = panel.BackColor; } catch { }
 
-            var bar = new WinPanel { Dock = DockStyle.Bottom, Height = 38, BackColor = MBg };
+            var bar = new WinPanel { Dock = DockStyle.Bottom, Height = 38, BackColor = MBg, Tag = "mbar" };   // mbar=全屏时隐藏的媒体控制条
             var btn = new Button { Text = "❚❚", Width = 28, FlatStyle = FlatStyle.Flat, ForeColor = MFg, BackColor = MBg, Font = new Font("Microsoft YaHei", 9) };
             // 去掉 Flat 按钮的反色边框与悬停反色，保持与主题一致
             btn.FlatAppearance.BorderSize = 0;
@@ -721,7 +699,7 @@ internal static class MediaPreview
             btn.FlatAppearance.MouseDownBackColor = MHv;
             var lblTime = new Label { Width = 96, Text = I18n.T("media_loading"), TextAlign = ContentAlignment.MiddleLeft, ForeColor = MMu, BackColor = MBg, AutoEllipsis = true, Font = new Font("Microsoft YaHei", 8) };
             // 进度条单独一行（原型：控制条上方一条通栏进度）
-            var progRow = new WinPanel { Dock = DockStyle.Bottom, Height = 14, BackColor = MBg, Padding = new Padding(10, 2, 10, 2) };
+            var progRow = new WinPanel { Dock = DockStyle.Bottom, Height = 14, BackColor = MBg, Padding = new Padding(10, 2, 10, 2), Tag = "mbar" };
             var prog = new SeekBar { Dock = DockStyle.Fill };
             progRow.Controls.Add(prog);
             // 左上角媒体规格角标：分辨率 · 时长。MediaElement 拿不到帧率、也判不了有无声轨，
@@ -764,6 +742,7 @@ internal static class MediaPreview
             };
             // 音量条：点击设值（与进度条同交互）；调过就记住（Config.PreviewVolume），下次预览直接用
             var volBar = new SeekBar { Width = 56 };
+            session.VolumeBar = volBar;   // 滚轮悬停音量条调音量（WheelFilter 经 PreviewForm.VideoWheel 取用）
             double vol0 = Math.Max(0.0, Math.Min(1.0, Config.PreviewVolume / 100.0));
             volBar.Ratio = vol0;
             session.Volume = vol0;
@@ -780,7 +759,8 @@ internal static class MediaPreview
             {
                 Text = "＋",
                 Width = 30,
-                Dock = DockStyle.Left,
+                // 不用 Dock：layoutBar 统一按绝对坐标定位所有按钮，Dock 会在 Resize 时
+                // 抢先重排并让 SetBounds 失效，导致右侧控件错位、倍速按钮被音量条盖住
                 FlatStyle = FlatStyle.Flat,
                 ForeColor = MFg,
                 BackColor = MBg,
@@ -789,7 +769,10 @@ internal static class MediaPreview
             markBtn.FlatAppearance.BorderSize = 0;
             markBtn.FlatAppearance.MouseOverBackColor = MHv;
             markBtn.FlatAppearance.MouseDownBackColor = MHv;
-            markBtn.Click += delegate { CullTray.Toggle(path); };
+            Tips.Set(markBtn, "加入/移出筛选架（右上角浮窗）");
+            Action updateMark = delegate { markBtn.Text = CullTray.Contains(path) ? "✓" : "＋"; };
+            markBtn.Click += delegate { CullTray.Toggle(path); updateMark(); };
+            updateMark();
             bar.Controls.Add(btn);
             bar.Controls.Add(lblTime);
             bar.Controls.Add(ruler);          // 鱼眼尺嵌在时间之后
@@ -803,21 +786,29 @@ internal static class MediaPreview
                 int right = bar.ClientSize.Width;
                 // 方点横线在 ruler 内 cy=26；按钮中线对齐它 → top=14
                 int lineTop = 14;
+                // 用开关判断，而非控件 Visible：构造期父级还没显示，Visible 恒为 false，
+                // 会导致倍速值不占位、尺子越过它，出现"当前倍速压住 2.5x/3x"的错位。
+                bool speedOn = Config.VideoSpeedToggle;
                 cls.SetBounds(right - 28, lineTop, 24, 24); right -= 32;
-                if (speedBtn.Visible) { speedBtn.SetBounds(right - 40, lineTop, 40, 24); right -= 44; }
                 volBar.SetBounds(right - 56, lineTop + 4, 56, 16); right -= 60;
                 muteBtn.SetBounds(right - 26, lineTop, 26, 24); right -= 30;
                 markBtn.SetBounds(right - 30, lineTop, 30, 24); right -= 34;
+                // 当前倍速提示固定紧跟在刻度尺右侧（尺子先扣掉它的占位，两者永不重叠）
+                int readoutW = speedOn ? Dpi.S(46) : 0;
+                right -= readoutW;
+                if (speedOn) speedBtn.SetBounds(right + Dpi.S(2), lineTop, readoutW - Dpi.S(4), 24);
                 btn.SetBounds(4, lineTop, 26, 24);
-                // 时间固定宽，紧跟鱼眼尺（原型：时间 → ruler → 音量）
+                // 时间固定宽，紧跟鱼眼尺（原型：时间 → ruler → 倍速值提示）
                 lblTime.SetBounds(32, lineTop, 78, 24);
-                // 尺左右间距对称：左侧距时间 8px，右侧距音量控件 8px，中间全部给尺（向右延伸）
                 int rulerX = 32 + 78 + 8;
-                // 宽度不能超过右侧按钮群留出的空间：窗口很窄时旧的 Math.Max(60,…) 会
-                // 让尺子压到倍速值按钮上（ruler 在 z-order 里更靠前，直接把文字盖住）。
-                int rulerW = Math.Max(0, right - rulerX - 8);
+                // 窗口拉宽时倍速尺不跟着无限拉伸，保持紧凑的 9 档排布
+                int rulerW = Math.Max(0, Math.Min(Dpi.S(240), right - rulerX - 8));
                 ruler.SetBounds(rulerX, 0, rulerW, bar.ClientSize.Height);
                 ruler.SendToBack();   // 任何情况下都让倍速值/音量等按钮压在尺子之上
+                // 宽度不足时隐藏 9 档刻度（否则挤成一团），倍速值仍显示
+                ruler.Visible = speedOn && rulerW >= Dpi.S(72);
+                speedBtn.Visible = speedOn;
+                if (speedOn) speedBtn.BringToFront();
             };
             bar.Resize += delegate { layoutBar(); };
             // progRow/bar 后加（最底层 Dock 先处理）→ 视觉顺序：进度 / 控制条
@@ -831,10 +822,12 @@ internal static class MediaPreview
             ruler.PreviewSpeed += delegate(double sp) { speedBtn.Text = SpeedText(sp); };
             ruler.RestoreSpeed += delegate { speedBtn.Text = SpeedText(ruler.Committed); };
 
-            // 画面交互：点击=播放/暂停。已移除"长按最高倍速"功能——倍速统一由底部刻度尺控制。
+            // 画面交互：点击=播放/暂停（画面缩放后的拖动平移不算点击）。
+            // 已移除"长按最高倍速"功能——倍速统一由底部刻度尺控制。
             session.WpfMedia.MouseLeftButtonUp += delegate(object s, System.Windows.Input.MouseButtonEventArgs e)
             {
                 e.Handled = true;
+                if (session.VidDragged) { session.VidEndDrag(); return; }
                 session.Toggle();
                 btn.Text = session.IsPlaying ? "❚❚" : "▶";
             };
@@ -879,6 +872,8 @@ internal static class MediaPreview
             //          ② ffmpeg 帧流 —— 系统解不了时顶上（ProRes / 10bit / 4:2:2 / HEVC 等）。
             // 并行探一次编码信息：探到系统一定解不了，就不等 MediaFailed 白等一次，直接切 ffmpeg。
             bool ffmpegStarted = false;
+            FfmpegVideoPanel ffmpegPanel = null;
+            Action handleVideoEnded = null;
             bool thumbShown = false;
             PictureBox thumbBox = null;
             VideoInfo probed = null;
@@ -911,6 +906,8 @@ internal static class MediaPreview
                     // 和下面 ffmpeg 的音频声道叠成"前后两次播放"
                     try { session.Pause(); } catch { }
                     var fv = new FfmpegVideoPanel(path, panel.Width, panel.Height, probed);
+                    ffmpegPanel = fv;
+                    fv.Ended += delegate { if (handleVideoEnded != null && ReferenceEquals(ffmpegPanel, fv)) handleVideoEnded(); };
                     fv.Dock = DockStyle.Fill;
                     fv.Visible = false;                        // 首帧到达再显示，避免闪黑
                     panel.Controls.Add(fv);
@@ -983,19 +980,43 @@ internal static class MediaPreview
                 }
                 catch { }
             });
-            session.Ended += delegate
+            // 视频播放结束后的动作（Config.VideoEndAction）：0=暂停 1=循环 2=下一文件 3=上一文件
+            handleVideoEnded = delegate
             {
-                // 视频自动循环播放：复位到开头继续播放，并同步右下角播放/暂停按钮状态
-                if (session.IsVideo)
+                int act = Config.VideoEndAction;
+                if (act == 2 || act == 3)
                 {
+                    var pf = panel.IsDisposed ? null : panel.FindForm() as PreviewForm;
+                    Action<int> nav = (pf != null && !pf.IsDisposed) ? pf.OnNavFile : null;
+                    if (nav != null)
+                    {
+                        int dir = act == 2 ? 1 : -1;
+                        Action go = delegate { try { if (pf != null && !pf.IsDisposed) nav(dir); } catch { } };
+                        if (pf.IsHandleCreated)
+                        {
+                            try { pf.BeginInvoke((MethodInvoker)delegate { go(); }); return; } catch { }
+                        }
+                        go();
+                        return;
+                    }
+                    act = 1;   // 没有可切换的预览窗（如独立窗口已脱钩）→ 回退为循环
+                }
+                if (act == 1)
+                {
+                    if (ffmpegPanel != null && !ffmpegPanel.IsDisposed) { ffmpegPanel.RestartFromStart(); return; }
                     try { session.SeekRatio(0); } catch { }   // 复位到开头（Position 只读，用 SeekRatio）
                     session.Play();
                     btn.Text = "❚❚";
                 }
-                else
+                else if (ffmpegPanel == null)
                 {
-                    btn.Text = "▶";
+                    btn.Text = "▶";   // 暂停：视频停在结尾，按钮回到播放态
                 }
+            };
+            session.Ended += delegate
+            {
+                if (session.IsVideo) handleVideoEnded();
+                else btn.Text = "▶";
             };
 
             btn.Click += delegate
@@ -1027,7 +1048,69 @@ internal static class MediaPreview
             return panel;
         }
 
-        // 快速估算音频时长（不读全文件）：MP3 解析首个帧头（CBR 按比特率 / VBR 按 Xing 帧数），WAV 按头块字节率
+        // ffmpeg/MCI 快速音频播放器：不触碰任何 UI 句柄（waveOutOpen / Process.Start /
+        // 纯数据 WinControl），可在后台线程构建。waveOutOpen + ffmpeg 进程启动实测
+        // ~500ms，放在 UI 线程（预览 BeginInvoke 里）会把全系统鼠标输入冻结半秒。
+        // 返回 null = 需要回退 WPF MediaSession 路径（那条必须 UI 线程建）。
+        internal static WinControl TryBuildFastAudioPlayer(string path, int w, int h)
+        {
+            if (FfmpegTools.FindFfmpeg() != null)
+            {
+                try
+                {
+                    var ff = new FfmpegAudioSession(path);
+                    if (!ff.HasFailed)
+                    {
+                        var mp = new WinControl { Size = new Size(w, h) };
+                        mp.Tag = ff;
+                        mp.Disposed += delegate { ff.Close(); };
+                        return mp;
+                    }
+                    ff.Close();
+                }
+                catch { }
+            }
+            // 真 MP3 走 MCI：无索引 MP3 的 Media Foundation 打开要全文件扫描求时长（大文件数秒），
+            // MCI 只读头部毫秒级打开。魔数检测过滤"假 MP3"（油管 DASH 流改扩展名，MCI 必败）；
+            // MCI 打开失败时仍回退 MediaElement
+            if (string.Equals(System.IO.Path.GetExtension(path), ".mp3", StringComparison.OrdinalIgnoreCase)
+                && IsRealMp3(path))
+            {
+                try
+                {
+                    var mci = new MciAudioSession(path);
+                    if (!mci.HasFailed)
+                    {
+                        var mp = new WinControl { Size = new Size(w, h) };
+                        mp.Tag = mci;
+                        mp.Disposed += delegate { mci.Close(); };
+                        return mp;
+                    }
+                    mci.Close();
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        // 后台线程预构建失败/过期时兜底：关掉已在播放的会话，避免"扫过即响"
+        internal static void DisposeFastAudioPlayer(WinControl ctl)
+        {
+            if (ctl == null) return;
+            try
+            {
+                var s = ctl.Tag as IMediaSession;
+                if (s != null) s.Close();
+            }
+            catch { }
+            try { ctl.Dispose(); } catch { }
+        }
+
+        // 快速估算音频时长（不读全文件）：
+        // MP4/M4A 读 mvhd（分片 fMP4 时长为 0 时读 mehd），WAV 读 fmt 块字节率，
+        // MP3 解析首个帧头（CBR 按比特率 / VBR 按 Xing 帧数）；其它容器交给 ffmpeg 探测。
+        // 注意：绝不能把 MP3 帧头扫描套到 m4a/ogg/flac 等容器上——AAC/moov 里的随机字节
+        // 会出现 0xFF 假帧同步，按假码率×文件大小算出的时长可能偏差数倍（如 59:47 报成 3h23m）。
         internal static double? EstimateDurationMs(string path)
         {
             try
@@ -1035,8 +1118,8 @@ internal static class MediaPreview
                 using (var fs = File.OpenRead(path))
                 {
                     long len = fs.Length;
-                    var head = new byte[10];
-                    if (fs.Read(head, 0, 10) < 10) return null;
+                    var head = new byte[12];
+                    if (fs.Read(head, 0, 12) < 12) return null;
                     // WAV：RIFF....WAVE，fmt 块第 28-31 字节是 byteRate
                     if (head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F' && head[8] == 'W' && head[9] == 'A')
                     {
@@ -1047,9 +1130,22 @@ internal static class MediaPreview
                         if (byteRate > 0) return (len - 44) * 1000.0 / byteRate;
                         return null;
                     }
+                    // ISO-BMFF（m4a/mp4/m4b，含 Bilibili XCoder 产出的分片 fMP4）：
+                    // 头部 4-7 字节是 ftyp/styp/moov 等 box 类型
+                    if ((head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p')
+                        || (head[4] == 'm' && head[5] == 'o' && head[6] == 'o' && head[7] == 'v')
+                        || (head[4] == 's' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'))
+                    {
+                        double? mp4 = ProbeMp4DurationMs(fs, len);
+                        if (mp4.HasValue && mp4.Value > 0) return mp4.Value;
+                        return EstimateFromFfmpeg(path);
+                    }
+                    bool hasId3 = head[0] == 'I' && head[1] == 'D' && head[2] == '3';
+                    bool mp3Ext = string.Equals(Path.GetExtension(path), ".mp3", StringComparison.OrdinalIgnoreCase);
+                    if (!hasId3 && !mp3Ext) return EstimateFromFfmpeg(path);
                     // MP3：跳过 ID3v2 标签
                     long dataStart = 0;
-                    if (head[0] == 'I' && head[1] == 'D' && head[2] == '3')
+                    if (hasId3)
                         dataStart = 10 + (((head[6] & 0x7f) << 21) | ((head[7] & 0x7f) << 14) | ((head[8] & 0x7f) << 7) | (head[9] & 0x7f));
                     fs.Position = dataStart;
                     var buf = new byte[65536];
@@ -1071,12 +1167,26 @@ internal static class MediaPreview
                         int[] srT2 = { 22050, 24000, 16000 };
                         int srate = (mpeg1 ? srT1[srIdx] : srT2[srIdx]);
                         int samplesPerFrame = mpeg1 ? 1152 : 576;
-                        // VBR：Xing/Info 标签带总帧数 → 精确
-                        int xoff = i + 4 + (mpeg1 ? 32 : 17);
-                        if (xoff + 16 <= n
-                            && ((buf[xoff] == 'X' && buf[xoff + 1] == 'i' && buf[xoff + 2] == 'n' && buf[xoff + 3] == 'g')
-                                || (buf[xoff] == 'I' && buf[xoff + 1] == 'n' && buf[xoff + 2] == 'f' && buf[xoff + 3] == 'o')))
+                        // 校验下一帧同步，排除数据区里偶然出现的 0xFF 假帧头
+                        int frameLen = (int)((long)(mpeg1 ? 144 : 72) * bitrate / srate) + ((buf[i + 2] >> 1) & 1);
+                        if (frameLen <= 4) continue;
+                        if (i + frameLen + 2 <= n)
                         {
+                            if (buf[i + frameLen] != 0xFF || (buf[i + frameLen + 1] & 0xE0) != 0xE0) continue;
+                        }
+                        else if (dataStart + i + frameLen > len)
+                        {
+                            continue;
+                        }
+                        // VBR：Xing/Info 标签带总帧数 → 精确
+                        // 侧信息长度随版本/声道数变化（MPEG1 立体声 32、单声道 17；MPEG2 17/9）
+                        int[] sideInfo = mpeg1 ? new[] { 32, 17 } : new[] { 17, 9 };
+                        foreach (int side in sideInfo)
+                        {
+                            int xoff = i + 4 + side;
+                            if (xoff + 16 > n) continue;
+                            if (!((buf[xoff] == 'X' && buf[xoff + 1] == 'i' && buf[xoff + 2] == 'n' && buf[xoff + 3] == 'g')
+                                || (buf[xoff] == 'I' && buf[xoff + 1] == 'n' && buf[xoff + 2] == 'f' && buf[xoff + 3] == 'o'))) continue;
                             int flags = (buf[xoff + 4] << 24) | (buf[xoff + 5] << 16) | (buf[xoff + 6] << 8) | buf[xoff + 7];
                             if ((flags & 1) != 0)
                             {
@@ -1088,9 +1198,125 @@ internal static class MediaPreview
                         long tail = len >= 128 ? 128 : 0;
                         return (len - dataStart - tail) * 8.0 * 1000.0 / bitrate;
                     }
+                    return EstimateFromFfmpeg(path);
                 }
             }
             catch { }
+            return null;
+        }
+
+        // 非 MP3/WAV/MP4 容器，或容器头部时长缺失时，用 ffmpeg -i 的 stderr 读取真实时长
+        private static double? EstimateFromFfmpeg(string path)
+        {
+            try
+            {
+                var vi = VideoProbe.ProbeCached(path);
+                if (vi != null && vi.DurationSec > 0) return vi.DurationSec * 1000.0;
+            }
+            catch { }
+            return null;
+        }
+
+        private static uint Be32(byte[] b, int i)
+        {
+            return ((uint)b[i] << 24) | ((uint)b[i + 1] << 16) | ((uint)b[i + 2] << 8) | b[i + 3];
+        }
+
+        private static ulong Be64(byte[] b, int i)
+        {
+            return ((ulong)Be32(b, i) << 32) | Be32(b, i + 4);
+        }
+
+        // 读取下一个 ISO-BMFF box 头；[4字节 size][4字节 type]，size=1 后跟 8 字节 largesize，size=0 到 end
+        private static bool NextMp4Box(FileStream fs, long end, ref long pos, out long payload, out long size, out string type)
+        {
+            payload = 0; size = 0; type = "";
+            if (pos + 8 > end) return false;
+            fs.Position = pos;
+            var h = new byte[8];
+            if (fs.Read(h, 0, 8) < 8) return false;
+            uint s32 = Be32(h, 0);
+            long hdr = 8, sz = s32;
+            if (s32 == 1)
+            {
+                var ext = new byte[8];
+                if (fs.Read(ext, 0, 8) < 8) return false;
+                sz = 0;
+                for (int i = 0; i < 8; i++) sz = (sz << 8) | ext[i];
+                hdr = 16;
+            }
+            else if (s32 == 0) sz = end - pos;
+            if (sz < hdr || pos + sz > end) return false;
+            type = Encoding.ASCII.GetString(h, 4, 4);
+            payload = pos + hdr;
+            size = sz - hdr;
+            pos += sz;
+            return true;
+        }
+
+        // 遍历顶层 box 找到 moov，读 mvhd 的 timescale/duration；分片 MP4（mvhd duration=0）回退 mvex/mehd
+        private static double? ProbeMp4DurationMs(FileStream fs, long len)
+        {
+            long pos = 0, p, sz;
+            string type;
+            for (int top = 0; top < 8192 && NextMp4Box(fs, len, ref pos, out p, out sz, out type); top++)
+            {
+                if (type != "moov") continue;
+                long cpos = p, cend = p + sz;
+                long mvexP = 0, mvexSz = 0;
+                uint ts = 0;
+                double? dur = null;
+                for (int child = 0; child < 256 && NextMp4Box(fs, cend, ref cpos, out p, out sz, out type); child++)
+                {
+                    if (type == "mvhd") dur = ParseMvhd(fs, p, sz, out ts);
+                    else if (type == "mvex") { mvexP = p; mvexSz = sz; }
+                }
+                if ((!dur.HasValue || dur.Value <= 0) && mvexSz > 0)
+                    dur = ParseMehd(fs, mvexP, mvexSz, ts);
+                return dur;
+            }
+            return null;
+        }
+
+        // mvhd：version 0 → timescale@12, duration@16(4字节)；version 1 → timescale@20, duration@24(8字节)
+        private static double? ParseMvhd(FileStream fs, long payload, long size, out uint timescale)
+        {
+            timescale = 0;
+            if (size < 20) return null;
+            var b = new byte[32];
+            int need = (int)Math.Min(size, b.Length);
+            fs.Position = payload;
+            if (fs.Read(b, 0, need) < need) return null;
+            if (b[0] == 1)
+            {
+                if (need < 32) return null;
+                timescale = Be32(b, 20);
+                ulong d = Be64(b, 24);
+                return timescale > 0 && d > 0 ? d * 1000.0 / timescale : (double?)null;
+            }
+            timescale = Be32(b, 12);
+            uint d0 = Be32(b, 16);
+            return timescale > 0 && d0 > 0 ? d0 * 1000.0 / timescale : (double?)null;
+        }
+
+        // mehd（分片 MP4 的总时长，单位同 mvhd timescale）：version 0 → @4(4字节)，version 1 → @4(8字节)
+        private static double? ParseMehd(FileStream fs, long payload, long size, uint timescale)
+        {
+            if (timescale == 0) return null;
+            long pos = payload, end = payload + size, p, sz;
+            string type;
+            for (int i = 0; i < 32 && NextMp4Box(fs, end, ref pos, out p, out sz, out type); i++)
+            {
+                if (type != "mehd" || sz < 8) continue;
+                var b = new byte[12];
+                fs.Position = p;
+                if (fs.Read(b, 0, 4) < 4) return null;
+                int need = b[0] == 1 ? 12 : 8;
+                if (sz < need) continue;
+                if (fs.Read(b, 4, need - 4) < need - 4) return null;
+                double units = b[0] == 1 ? Be64(b, 4) : Be32(b, 4);
+                return units > 0 ? units * 1000.0 / timescale : (double?)null;
+            }
             return null;
         }
 
@@ -1108,6 +1334,138 @@ internal static class MediaPreview
         {
             var session = root.Tag as IMediaSession;
             if (session != null) session.Reload(path);
+        }
+
+        // 视频预览固定键动作值（与 Config.VideoKey*Action / 设置面板下拉顺序一致）
+        internal const int VkActNone = 0;
+        internal const int VkActToggle = 1;
+        internal const int VkActRewind = 2;
+        internal const int VkActForward = 3;
+        internal const int VkActMute = 4;
+        internal const int VkActSpeedDown = 5;
+        internal const int VkActSpeedUp = 6;
+        internal const int VkActClose = 7;
+
+        // 键盘钩子只传动作值，具体媒体操作在这里按当前预览的播放路径分发。
+        // 主路径走 IMediaSession；ffmpeg 兜底路径的面板是 root 的子控件，方法已加 internal 转发。
+        internal static bool RunVideoKeyAction(WinControl root, int action)
+        {
+            if (root == null || root.IsDisposed || action == VkActNone) return false;
+            if (action == VkActClose)
+            {
+                var form = root.FindForm();
+                if (form == null || form.IsDisposed) return false;
+                form.Close();
+                return true;
+            }
+
+            var ffmpeg = FindFfmpegVideoPanel(root);
+            if (ffmpeg != null && ffmpeg.Visible)
+            {
+                switch (action)
+                {
+                    case VkActToggle: ffmpeg.KeyTogglePlay(); return true;
+                    case VkActRewind: ffmpeg.KeySeekSeconds(-5); return true;
+                    case VkActForward: ffmpeg.KeySeekSeconds(5); return true;
+                    case VkActMute: ffmpeg.KeyToggleAudio(); return true;
+                    case VkActSpeedDown: ffmpeg.KeySetSpeed(StepSpeed(ffmpegSpeed(ffmpeg), -1)); return true;
+                    case VkActSpeedUp: ffmpeg.KeySetSpeed(StepSpeed(ffmpegSpeed(ffmpeg), 1)); return true;
+                }
+                return false;
+            }
+
+            var session = root.Tag as IMediaSession;
+            if (session == null) return false;
+            switch (action)
+            {
+                case VkActToggle: session.Toggle(); UpdateVideoUi(root, null, null); return true;
+                case VkActRewind: SeekSeconds(session, -5); return true;
+                case VkActForward: SeekSeconds(session, 5); return true;
+                case VkActMute: ToggleMute(session, root); return true;
+                case VkActSpeedDown: SetSpeedStep(session, root, -1); return true;
+                case VkActSpeedUp: SetSpeedStep(session, root, 1); return true;
+            }
+            return false;
+        }
+
+        private static double ffmpegSpeed(FfmpegVideoPanel p) { try { return p.Speed; } catch { return 1.0; } }
+
+        private static FfmpegVideoPanel FindFfmpegVideoPanel(WinControl root)
+        {
+            if (root == null) return null;
+            foreach (Control c in root.Controls)
+            {
+                var f = c as FfmpegVideoPanel;
+                if (f != null) return f;
+                f = FindFfmpegVideoPanel(c);
+                if (f != null) return f;
+            }
+            return null;
+        }
+
+        private static void SeekSeconds(IMediaSession session, double delta)
+        {
+            try
+            {
+                var dur = session.Duration;
+                if (dur <= TimeSpan.Zero) return;
+                double t = Math.Max(0.0, Math.Min(dur.TotalSeconds, session.Position.TotalSeconds + delta));
+                session.SeekRatio(t / dur.TotalSeconds);
+            }
+            catch { }
+        }
+
+        private static void ToggleMute(IMediaSession session, WinControl root)
+        {
+            var ms = session as MediaSession;
+            if (ms == null) return;
+            bool muted = false;
+            try { muted = !ms.WpfMedia.IsMuted; ms.WpfMedia.IsMuted = muted; }
+            catch { return; }
+            UpdateVideoUi(root, null, muted);
+        }
+
+        private static double StepSpeed(double current, int dir)
+        {
+            int idx = 0;
+            double best = double.MaxValue;
+            for (int i = 0; i < SpeedSteps.Length; i++)
+            {
+                double d = Math.Abs(SpeedSteps[i] - current);
+                if (d < best) { best = d; idx = i; }
+            }
+            idx = Math.Max(0, Math.Min(SpeedSteps.Length - 1, idx + dir));
+            return SpeedSteps[idx];
+        }
+
+        private static void SetSpeedStep(IMediaSession session, WinControl root, int dir)
+        {
+            try
+            {
+                double next = StepSpeed(session.SpeedRatio, dir);
+                session.SpeedRatio = next;
+                UpdateVideoUi(root, next, null);
+            }
+            catch { }
+        }
+
+        private static void UpdateVideoUi(WinControl root, double? speed, bool? muted)
+        {
+            if (root == null || root.IsDisposed) return;
+            foreach (Control c in root.Controls)
+            {
+                var ruler = c as SpeedRuler;
+                if (ruler != null && speed.HasValue) { try { ruler.SetCommitted(speed.Value); } catch { } }
+                var btn = c as Button;
+                if (btn != null)
+                {
+                    if (muted.HasValue && (btn.Text == "🔇" || btn.Text == "🔊"))
+                        btn.Text = muted.Value ? "🔇" : "🔊";
+                    if (speed.HasValue && btn.Text.EndsWith("×", StringComparison.Ordinal))
+                        btn.Text = SpeedText(speed.Value);
+                }
+                UpdateVideoUi(c, speed, muted);
+            }
         }
 
         // ===== SVG：IE 引擎回退渲染（UI 线程，Shell 无 SVG 缩略图扩展时）=====
@@ -1273,8 +1631,15 @@ internal static class MediaPreview
                 using (var b = new SolidBrush(MBg)) g.FillRectangle(b, 0, 0, w, h);
                 using (var p = new Pen(MBd)) g.DrawRectangle(p, 0, 0, w - 1, h - 1);
                 using (var f = new Font(Config.FontName, 8f))
-                    TextRenderer.DrawText(g, _tipText, f, new Rectangle(0, 1, w, h), MFg,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    using (var br = new SolidBrush(MFg))
+                        TextPaint.DrawCentered(g, _tipText, f, br, new RectangleF(0, 1, w, h));
+            }
+
+            private double XToSec(int x)
+            {
+                if (Width <= 8 || DurationSec <= 0) return 0;
+                double r = Math.Max(0.0, Math.Min(1.0, (x - 4.0) / (Width - 8)));
+                return r * DurationSec;
             }
 
             protected override void OnPaint(PaintEventArgs e)
@@ -1295,8 +1660,13 @@ internal static class MediaPreview
             protected override void OnMouseDown(MouseEventArgs e)
             {
                 base.OnMouseDown(e);
-                if (e.Button != MouseButtons.Left || Seek == null || Width <= 8) return;
-                Seek((double)(e.X - 4) / (Width - 8));
+                if (e.Button != MouseButtons.Left || Width <= 8) return;
+                if (Seek == null) return;
+                // 进度条按秒换算比例；音量条 DurationSec=0 时退回像素比例
+                double ratio = DurationSec > 0
+                    ? XToSec(e.X) / DurationSec
+                    : (double)(e.X - 4) / (Width - 8);
+                Seek(Math.Max(0.0, Math.Min(1.0, ratio)));
             }
         }
     }
@@ -1342,6 +1712,7 @@ internal static class MediaPreview
                 Stretch = WpfStretch.Uniform
             };
             _host.Child = _me;
+            if (isVideo) BindVidDrag();   // 画面拖动平移（放大后）
             // 视频默认静音（Config.PreviewMuted，办公室友好）：控制条喇叭键恢复出声
             if (isVideo && Config.PreviewMuted) { try { _me.IsMuted = true; } catch { } }
             _me.MediaOpened += delegate
@@ -1370,7 +1741,8 @@ internal static class MediaPreview
             _me.MediaEnded += delegate
             {
                 _playing = false;
-                try { _me.Position = TimeSpan.Zero; } catch { }
+                // 视频停在结尾（由 VideoEndAction 决定暂停/循环/切文件）；音频复位到开头
+                if (!IsVideo) { try { _me.Position = TimeSpan.Zero; } catch { } }
                 var a = Ended; if (a != null) { try { a(); } catch { } }
             };
             // 打开超时：DASH 容器等“假 MP3”会让 Media Foundation 长时间打不开（甚至不回调），
@@ -1436,10 +1808,173 @@ internal static class MediaPreview
             set { try { _me.Volume = Math.Max(0.0, Math.Min(1.0, value)); } catch { } }
         }
 
+        // ===== 视频画面缩放/平移（滚轮在画面上=以光标为锚点缩放；放大后左键拖动平移）=====
+        // 全部用 dip 坐标（WPF 元素空间）；滚轮进来的屏幕像素坐标在入口换算。
+        // 拖动平移的增量统一从屏幕光标位置经宿主换算——不能用 e.GetPosition(_me)：
+        // 它会被 RenderTransform 反变换，放大越多每步位移越小，表现成"不跟手"
+        private double _vz = 1.0;
+        private double _vpx, _vpy;               // 平移量：显示矩形中心相对 letterbox 中心的偏移（dip）
+        private System.Drawing.PointF? _vidDragStart;
+        private bool _vidDragged;
+        internal MediaPreview.SeekBar VolumeBar { get; set; } // 控制条上的音量 SeekBar（滚轮调音量用，MediaPlayer 注入）
+
+        internal bool VidZoomed { get { return _vz > 1.001; } }
+        internal bool VidDragged { get { return _vidDragged; } }
+        internal void VidEndDrag() { _vidDragged = false; }
+
+        // 画面在宿主内的适配矩形（zoom=1 时 Stretch=Uniform 的 letterbox 位置，dip）
+        private System.Drawing.RectangleF VidFitRect()
+        {
+            try
+            {
+                double w = _me.ActualWidth, h = _me.ActualHeight;
+                int nw = NaturalWidth, nh = NaturalHeight;
+                if (w < 1 || h < 1 || nw <= 0 || nh <= 0) return System.Drawing.RectangleF.Empty;
+                double sc = Math.Min(w / nw, h / nh);
+                float fw = (float)(nw * sc), fh = (float)(nh * sc);
+                return new System.Drawing.RectangleF((float)((w - fw) / 2), (float)((h - fh) / 2), fw, fh);
+            }
+            catch { return System.Drawing.RectangleF.Empty; }
+        }
+
+        private System.Drawing.RectangleF VidDispRect()
+        {
+            var fit = VidFitRect();
+            if (fit.Width <= 0) return fit;
+            double w = fit.Width * _vz, h = fit.Height * _vz;
+            double cx = fit.Left + fit.Width / 2 + _vpx, cy = fit.Top + fit.Height / 2 + _vpy;
+            return new System.Drawing.RectangleF((float)(cx - w / 2), (float)(cy - h / 2), (float)w, (float)h);
+        }
+
+        // 屏幕像素坐标 → 宿主内 dip 坐标（ElementHost 可能带 DPI 缩放，按尺寸比例换算）
+        internal System.Drawing.PointF VidHostPoint(int sx, int sy)
+        {
+            try
+            {
+                var p = _host.PointToClient(new System.Drawing.Point(sx, sy));
+                double w = _host.ClientSize.Width, h = _host.ClientSize.Height;
+                double mw = _me.ActualWidth, mh = _me.ActualHeight;
+                if (w < 1 || h < 1 || mw < 1 || mh < 1) return new System.Drawing.PointF(p.X, p.Y);
+                return new System.Drawing.PointF((float)(p.X * mw / w), (float)(p.Y * mh / h));
+            }
+            catch { return new System.Drawing.PointF(-1, -1); }
+        }
+
+        // 光标（屏幕坐标）是否落在当前显示的画面上
+        internal bool VidContains(int sx, int sy)
+        {
+            var disp = VidDispRect();
+            if (disp.Width <= 0) return false;
+            var mp = VidHostPoint(sx, sy);
+            return disp.Contains(mp.X, mp.Y);
+        }
+
+        internal void VidZoomAt(int sx, int sy, int delta)
+        {
+            var fit = VidFitRect();
+            if (fit.Width <= 0) return;
+            var mp = VidHostPoint(sx, sy);
+            var disp = VidDispRect();
+            double ix = (mp.X - disp.Left) / _vz, iy = (mp.Y - disp.Top) / _vz;
+            double z = Math.Max(1.0, Math.Min(8.0, _vz * (delta > 0 ? 1.25 : 0.8)));
+            double w2 = fit.Width * z, h2 = fit.Height * z;
+            double left2 = mp.X - ix * z, top2 = mp.Y - iy * z;
+            _vpx = left2 + w2 / 2 - (fit.Left + fit.Width / 2);
+            _vpy = top2 + h2 / 2 - (fit.Top + fit.Height / 2);
+            _vz = z;
+            VidClampPan(fit);
+            if (_vz <= 1.001) { VidReset(); return; }
+            VidApply();
+        }
+
+        // 显示矩形（≥ fit）允许平移的边界：画面边缘最多缩到 letterbox 边缘
+        private void VidClampPan(System.Drawing.RectangleF fit)
+        {
+            var disp = VidDispRect();
+            double loX = fit.Left - (disp.Width - fit.Width), hiX = fit.Left;
+            double loY = fit.Top - (disp.Height - fit.Height), hiY = fit.Top;
+            double nl = Math.Max(loX, Math.Min(hiX, disp.Left));
+            double nt = Math.Max(loY, Math.Min(hiY, disp.Top));
+            _vpx += nl - disp.Left;
+            _vpy += nt - disp.Top;
+        }
+
+        internal void VidPan(double ddx, double ddy)
+        {
+            var fit = VidFitRect();
+            if (fit.Width <= 0 || !VidZoomed) return;
+            _vpx += ddx; _vpy += ddy;
+            VidClampPan(fit);
+            VidApply();
+        }
+
+        internal void VidReset()
+        {
+            _vz = 1; _vpx = 0; _vpy = 0;
+            try { _me.RenderTransform = null; _me.Cursor = null; } catch { }
+        }
+
+        // 缩放/平移落到 MediaElement：p → z*p + t（相对元素左上角），t 由"letterbox 矩形映射到显示矩形"推出
+        private void VidApply()
+        {
+            try
+            {
+                var fit = VidFitRect();
+                if (fit.Width <= 0) return;
+                var tg = new System.Windows.Media.TransformGroup();
+                tg.Children.Add(new System.Windows.Media.ScaleTransform(_vz, _vz));
+                tg.Children.Add(new System.Windows.Media.TranslateTransform(
+                    _vpx + (fit.Left + fit.Width / 2) * (1 - _vz),
+                    _vpy + (fit.Top + fit.Height / 2) * (1 - _vz)));
+                _me.RenderTransform = tg;
+                _me.Cursor = System.Windows.Input.Cursors.SizeAll;
+            }
+            catch { }
+        }
+
+        // 画面拖动平移（仅放大后）；拖过的点击不触发播放/暂停（MediaPlayer 的 Up 处理器会问 VidDragged）。
+        // 增量从屏幕光标经 VidHostPoint 换算成 dip，与 RenderTransform 无关，保证 1:1 跟手
+        private void BindVidDrag()
+        {
+            _me.MouseLeftButtonDown += delegate(object s, System.Windows.Input.MouseButtonEventArgs e)
+            {
+                _vidDragged = false;
+                if (_vz <= 1.001) return;
+                _vidDragStart = VidHostPoint(System.Windows.Forms.Cursor.Position.X, System.Windows.Forms.Cursor.Position.Y);
+                try { _me.CaptureMouse(); } catch { }
+                e.Handled = true;
+            };
+            _me.MouseMove += delegate(object s, System.Windows.Input.MouseEventArgs e)
+            {
+                if (_vidDragStart == null) return;
+                var hp = VidHostPoint(System.Windows.Forms.Cursor.Position.X, System.Windows.Forms.Cursor.Position.Y);
+                double dx = hp.X - _vidDragStart.Value.X, dy = hp.Y - _vidDragStart.Value.Y;
+                if (!_vidDragged && Math.Abs(dx) + Math.Abs(dy) < 3) return;
+                _vidDragged = true;
+                _vidDragStart = hp;
+                VidPan(dx, dy);
+                e.Handled = true;
+            };
+            _me.MouseLeftButtonUp += delegate(object s, System.Windows.Input.MouseButtonEventArgs e)
+            {
+                if (_vidDragStart == null) return;
+                _vidDragStart = null;
+                try { _me.ReleaseMouseCapture(); } catch { }
+                e.Handled = true;
+            };
+        }
+
         public void Play()
         {
             if (_failed) return;
-            try { _me.Play(); _playing = true; } catch { }
+            try
+            {
+                // 播完后再次播放：从头开始（停在末尾直接 Play 可能立刻再次触发 MediaEnded）
+                if (_total > TimeSpan.Zero && _me.Position >= _total - TimeSpan.FromMilliseconds(150))
+                    _me.Position = TimeSpan.Zero;
+                _me.Play(); _playing = true;
+            }
+            catch { }
         }
 
         public void Pause()
@@ -1917,8 +2452,8 @@ internal static class MediaPreview
             using (var b = new SolidBrush(MediaPreview.MBg)) g.FillRectangle(b, 0, 0, w, h);
             using (var p = new Pen(MediaPreview.MBd)) g.DrawRectangle(p, 0, 0, w - 1, h - 1);
             using (var f = new Font(Config.FontName, 8f))
-                TextRenderer.DrawText(g, _tipText, f, new Rectangle(0, 1, w, h), MediaPreview.MFg,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                using (var br = new SolidBrush(MediaPreview.MFg))
+                    TextPaint.DrawCentered(g, _tipText, f, br, new RectangleF(0, 1, w, h));
         }
     }
 

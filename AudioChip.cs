@@ -28,7 +28,7 @@ namespace HoverExplorer
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            TextPaint.Begin(g);
             RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
             float rad = Height / 2f;
             using (var path = new GraphicsPath())

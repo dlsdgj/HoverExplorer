@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -26,10 +27,45 @@ namespace HoverExplorer
     // 抗锯齿 Label：双缓冲位图上 DrawString 默认不抗锯齿，需显式设 TextRenderingHint
     internal class SmoothLabel : Label
     {
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (!ListBgPainter.Active || !ListBgPainter.DrawPanel(e.Graphics, ClientRectangle, this, BackColor))
+                base.OnPaintBackground(e);
+        }
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            TextPaint.Begin(e.Graphics);
             base.OnPaint(e);
+        }
+    }
+
+    // 图片背景下的透明容器：铺整面板模糊图切片，让标题/排序/状态等带与列表区贯通
+    internal class BgPanel : Panel
+    {
+        public BgPanel() { DoubleBuffered = true; }
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (!ListBgPainter.Active || !ListBgPainter.DrawPanel(e.Graphics, ClientRectangle, this, BackColor))
+                base.OnPaintBackground(e);
+        }
+    }
+
+    internal class BgFlowLayout : FlowLayoutPanel
+    {
+        public BgFlowLayout() { DoubleBuffered = true; }
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (!ListBgPainter.Active || !ListBgPainter.DrawPanel(e.Graphics, ClientRectangle, this, BackColor))
+                base.OnPaintBackground(e);
+        }
+    }
+
+    internal class BgLabel : Label
+    {
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (!ListBgPainter.Active || !ListBgPainter.DrawPanel(e.Graphics, ClientRectangle, this, BackColor))
+                base.OnPaintBackground(e);
         }
     }
 
@@ -44,12 +80,12 @@ namespace HoverExplorer
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
-            BackColor = Color.FromArgb(0xFF, 0xF5, 0x9C);
+            BackColor = Config.ListBg;
             _lbl = new SmoothLabel
             {
                 AutoSize = false,
-                ForeColor = Color.Black,
-                BackColor = Color.FromArgb(0xFF, 0xF5, 0x9C),
+                ForeColor = Config.ListFg,
+                BackColor = Config.ListBg,
                 Location = new Point(5, 3),
                 Font = new Font(Config.FontName, Config.FontSize),
                 UseCompatibleTextRendering = true,
@@ -100,37 +136,250 @@ namespace HoverExplorer
 
         // 用 Show()/Hide() 才会真正走 ShowWithoutActivation + WS_EX_NOACTIVATE，
         // 直接改 Visible 可能让前台窗口失焦
-        public void ShowTip() { if (!Visible) Show(); }
+        public void ShowTip()
+        {
+            // 提示窗可能跨配色切换复用，显示前同步当前方案色
+            if (BackColor != Config.ListBg)
+            {
+                BackColor = Config.ListBg;
+                _lbl.BackColor = Config.ListBg;
+                _lbl.ForeColor = Config.ListFg;
+                Invalidate();
+            }
+            if (!Visible) Show();
+        }
         public void HideTip() { if (Visible) Hide(); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            TextPaint.Begin(e.Graphics);
             // 提示文字一律 1px 细边：圆角模式的非客户区粗描边（FramePad 还会内缩裁掉文字）
             // 对小尺寸提示窗太重，不需要跟随 WindowCorners
-            using (var pen = new Pen(Color.FromArgb(0xCC, 0xA8, 0x00))) e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            using (var pen = new Pen(Config.ListBd)) e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+        }
+    }
+
+    // 底部提示覆盖层（对齐原型 footer-hint-slide.html）：直接绘制在宿主窗口内部，
+    // 不是独立顶层窗口——因此没有窗口阴影；底部两角由宿主自身的圆角非客户区描边决定，天然一致。
+    // 两行结构：标题 + 元信息；默认盖住宿主底部（状态栏/格式标签行），悬停底部控件时上移到其上方。
+    // 背景/标题色/元信息色/字号均可在设置页单独调整（hintbg/hint/hintmeta + hint 字体分区）。
+    // 通过 WM_NCHITTEST→HTTRANSPARENT 实现鼠标穿透：盖住按钮时按钮仍能 hover/点击。
+    internal class HintOverlay : Control
+    {
+        private string _title = "", _meta = "";
+        private bool _hasMeta;
+        private readonly Timer _anim;
+        private float _curOp, _tgtOp;
+        private int _curY, _tgtY;
+        private bool _want;
+        private string _fontSig = "";
+        private Font _tFont, _mFont;
+        private Color _hostBack = Color.White;
+
+        public string CurrentText { get { return _title; } }
+        public bool IsShowing { get { return _want && Visible; } }
+
+        public HintOverlay()
+        {
+            DoubleBuffered = true;
+            Visible = false;
+            _anim = new Timer { Interval = 15 };
+            _anim.Tick += (s, e) => Step();
+        }
+
+        // 鼠标穿透：命中测试返回 HTTRANSPARENT，消息落到下方的按钮/行上
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x84 /*WM_NCHITTEST*/) { m.Result = (IntPtr)(-1); return; }
+            base.WndProc(ref m);
+        }
+
+        // 每次显示都套用最新配色/字体，设置页改完下一次悬停即生效
+        public void ApplyStyle()
+        {
+            float tsz = Config.ListHintFontSize;
+            string sig = Config.ListHintFontName + "|" + tsz.ToString("0.0#");
+            if (sig != _fontSig)
+            {
+                _fontSig = sig;
+                Font tf = Config.ListHintFont();
+                if (_tFont != null) _tFont.Dispose();
+                _tFont = tf;
+                Font mf;
+                try { mf = new Font(tf.FontFamily, Math.Max(6f, tsz - 1.5f), tf.Style); }
+                catch { mf = (Font)tf.Clone(); }
+                if (_mFont != null) _mFont.Dispose();
+                _mFont = mf;
+            }
+        }
+
+        private int MeasureHeight(bool hasMeta)
+        {
+            int tH = Dpi.S(16) + Dpi.S(5);                 // 标题行 + 上内边距
+            int mH = hasMeta ? Dpi.S(15) + Dpi.S(4) : 0;   // 元信息行 + 下内边距
+            return Math.Max(Dpi.S(28), tH + mH);
+        }
+
+        // host: 宿主；ctl: 当前悬停控件（决定是否上移，可为 null）；title/meta: 文案
+        public void Present(Form host, Control ctl, string title, string meta)
+        {
+            if (host == null || host.IsDisposed) return;
+            if (Parent != host)
+            {
+                if (Parent != null) Parent.Controls.Remove(this);
+                host.Controls.Add(this);
+                _want = false;   // 换宿主重新淡入
+            }
+            ApplyStyle();
+            _hostBack = host.BackColor;
+            _title = (title ?? "").Replace('\r', ' ').Replace('\n', ' ');
+            _hasMeta = !string.IsNullOrEmpty(meta);
+            _meta = _hasMeta ? meta.Replace('\r', ' ').Replace('\n', ' ') : "";
+            int h = MeasureHeight(_hasMeta);
+            int w = host.ClientSize.Width;
+            if (w <= 0) return;
+            int y = host.ClientSize.Height - h;        // 默认盖住底部
+            if (IsBottomControl(host, ctl))
+            {
+                // 悬停底部控件（格式标签等）→ 提示上移到控件上方，把按钮让出来
+                int ctlTop = host.PointToClient(ctl.PointToScreen(Point.Empty)).Y;
+                y = ctlTop - h - Dpi.S(2);
+                if (y < 0) y = host.ClientSize.Height - h;
+            }
+            else if (ctl != null && !ctl.IsDisposed)
+            {
+                // 悬停的小控件若正好压在底部提示区域上（如列表最后一行），提示改到该行上方，
+                // 避免盖住用户正在看的文件；其它行仍留在窗口底部。
+                int strip = Math.Max(Dpi.S(40), host.ClientSize.Height / 6);
+                if (ctl.Height <= strip)
+                {
+                    Point cp = host.PointToClient(ctl.PointToScreen(Point.Empty));
+                    if (cp.Y < host.ClientSize.Height && cp.Y + ctl.Height > y)
+                    {
+                        y = cp.Y - h - Dpi.S(2);
+                        if (y < 0) y = 0;
+                    }
+                }
+            }
+            if (y < 0) y = 0;
+            _tgtY = y;
+            if (!_want) _curY = y;                     // 首次出现直接落位，只做淡入
+            _tgtOp = 1f; _want = true;
+            if (Width != w) Width = w;
+            if (Height != h) Height = h;
+            Left = 0; Top = _curY;
+            if (!Visible) { _curOp = 0f; Visible = true; }
+            BringToFront();
+            if (!_anim.Enabled) _anim.Start();
+            Invalidate();
+        }
+
+        // 控件位于宿主底部一条（格式标签/状态栏所在高度）内 → 视为底部控件
+        private static bool IsBottomControl(Form host, Control ctl)
+        {
+            // 只有宿主直接挂载的底部小控件（格式标签等）才让提示上移。
+            // 列表行/信息大面板虽落在底部区域内，但提示应留在窗口底部，不能跑到鼠标上方。
+            if (host == null || ctl == null || ctl.IsDisposed) return false;
+            if (Tips.IsForcedBottom(ctl)) return true;
+            if (ctl.Parent != host) return false;
+            int strip = Math.Max(Dpi.S(40), host.ClientSize.Height / 6);
+            if (ctl.Height > strip) return false;
+            Point p = host.PointToClient(ctl.PointToScreen(Point.Empty));
+            int bottom = p.Y + ctl.Height;
+            return bottom >= host.ClientSize.Height - strip && p.Y >= 0;
+        }
+
+        public void Dismiss()
+        {
+            _tgtOp = 0f;
+            if (!_anim.Enabled) _anim.Start();
+        }
+
+        private void Step()
+        {
+            bool dirty = false;
+            if (Math.Abs(_curOp - _tgtOp) > 0.001f)
+            {
+                _curOp += (_tgtOp - _curOp) * 0.3f;
+                if (Math.Abs(_curOp - _tgtOp) < 0.03f) _curOp = _tgtOp;
+                dirty = true;
+            }
+            // 位置滑动（盖底 ↔ 上移）
+            if (_curY != _tgtY)
+            {
+                int d = _tgtY - _curY;
+                int step = Math.Max(1, Math.Abs(d) / 4);
+                _curY += Math.Sign(d) * Math.Min(step, Math.Abs(d));
+                Top = _curY;
+            }
+            if (_tgtOp <= 0.001f && _curOp <= 0.03f)
+            {
+                _anim.Stop();
+                _want = false;
+                Visible = false;
+                return;
+            }
+            if (dirty) Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            TextPaint.Begin(g);
+            // 覆盖层矩形绘制在宿主客户区内：底部两角由宿主圆角边框裁剪/描边，与窗口圆角一致
+            Color bg = Blend(_hostBack, Config.ListHintBg, _curOp);
+            using (var b = new SolidBrush(bg)) g.FillRectangle(b, ClientRectangle);
+            int pad = Dpi.S(10);
+            Color fg = Blend(Config.ListHintBg, Config.ListHint, _curOp);
+            using (var fgBrush = new SolidBrush(fg))
+                TextPaint.DrawEllipsis(g, _title, _tFont, fgBrush,
+                    new RectangleF(pad, Dpi.S(5), Math.Max(0, Width - pad * 2), Dpi.S(16)));
+            if (_hasMeta)
+            {
+                Color mg = Blend(Config.ListHintBg, Config.ListHintMeta, _curOp);
+                using (var mgBrush = new SolidBrush(mg))
+                    TextPaint.DrawEllipsis(g, _meta, _mFont, mgBrush,
+                        new RectangleF(pad, Dpi.S(5) + Dpi.S(16) + 1, Math.Max(0, Width - pad * 2), Dpi.S(15)));
+            }
+        }
+
+        // 淡入淡出用颜色混合模拟（子控件没有 Form.Opacity 可用）
+        private static Color Blend(Color a, Color b, float t)
+        {
+            if (t < 0f) t = 0f; if (t > 1f) t = 1f;
+            return Color.FromArgb(
+                (int)(a.R + (b.R - a.R) * t),
+                (int)(a.G + (b.G - a.G) * t),
+                (int)(a.B + (b.B - a.B) * t));
         }
     }
 
     // 列表/预览窗口的按钮提示统一管理：受 Config.ShowTips 开关控制。
-    // 提示直接挂在宿主窗口底部，不再创建独立浮窗（会抢前台焦点）。
+    // 提示以覆盖层形式绘制在宿主窗口内部底部（HintOverlay，鼠标穿透），悬停底部控件时上移。
     internal static class Tips
     {
-        private static int BarH { get { return Dpi.S(22); } }
+        // 一条提示：标题 + 可选元信息（第二行）
+        private sealed class TipEntry { public string Title; public string Meta; }
         // 文案始终登记（与开关状态无关），开关开启后 ApplyConfig 才能为已存在的控件恢复绑定
-        private static readonly Dictionary<Control, string> _map = new Dictionary<Control, string>();
+        private static readonly Dictionary<Control, TipEntry> _map = new Dictionary<Control, TipEntry>();
         // 已挂上事件的控件，防止重复绑定
         private static readonly HashSet<Control> _bound = new HashSet<Control>();
         // 允许"菜单打开期间"仍显示底部提示的控件（复制按钮悬停即弹菜单，需放行）
         private static readonly HashSet<Control> _menuOk = new HashSet<Control>();
+        // 标记为"底部控件"：即使嵌在子面板里，提示也要上移而不是盖住按钮
+        private static readonly HashSet<Control> _forceBottom = new HashSet<Control>();
         private static readonly Timer _timer = new Timer { Interval = 300 };
         private static Timer _leaveCheck;          // 复制按钮"假 MouseLeave"延迟复查
         private static Control _leaveCheckTarget;
         private static TipForm _form;      // 仅 Flash（无宿主窗口的一次性门控提示）使用
+        private static TipForm _extTip;    // 筛选架等窄条窗口：提示放在窗口外部，不盖自身内容
         private static Control _cur;
         private static Form _host;
-        private static SmoothLabel _bar;
+        private static HintOverlay _barForm;
+        private static Control _lastCtl;
+        private static string _lastTitle, _lastMeta;
+        private static Timer _follow;      // 宿主移动/关闭时让浮条跟随或收起
 
         static Tips()
         {
@@ -139,13 +388,18 @@ namespace HoverExplorer
 
         public static void Set(Control c, string text, bool allowWithMenu = false)
         {
+            Set(c, text, null, allowWithMenu);
+        }
+
+        public static void Set(Control c, string title, string meta, bool allowWithMenu = false)
+        {
             if (c == null || c.IsDisposed) return;
-            if (string.IsNullOrEmpty(text))
+            if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(meta))
             {
                 _map.Remove(c); Unbind(c); _menuOk.Remove(c);
                 return;
             }
-            _map[c] = text;                         // 无论开关状态都登记，供开启后恢复
+            _map[c] = new TipEntry { Title = title, Meta = meta };
             if (allowWithMenu) _menuOk.Add(c); else _menuOk.Remove(c);
             if (Config.ShowTips) Bind(c); else Unbind(c);
         }
@@ -153,8 +407,18 @@ namespace HoverExplorer
         internal static string TextOf(Control c)
         {
             if (c == null || c.IsDisposed) return null;
-            string t;
-            return _map.TryGetValue(c, out t) ? t : null;
+            TipEntry e;
+            return _map.TryGetValue(c, out e) ? e.Title : null;
+        }
+
+        public static void MarkBottom(Control c)
+        {
+            if (c != null && !c.IsDisposed) _forceBottom.Add(c);
+        }
+
+        internal static bool IsForcedBottom(Control c)
+        {
+            return c != null && _forceBottom.Contains(c);
         }
 
         // 开关切换时同步事件绑定：开启要为已存在的控件补绑，关闭要全部摘掉。
@@ -242,6 +506,7 @@ namespace HoverExplorer
             if (c == null) return;
             _map.Remove(c);
             _menuOk.Remove(c);
+            _forceBottom.Remove(c);
             _bound.Remove(c);
             if (_cur == c) Hide();
             if (_host != null && (_host.IsDisposed || c == _host)) DetachBar();
@@ -253,43 +518,82 @@ namespace HoverExplorer
             // 菜单打开期间不弹提示，避免盖到菜单项上；复制按钮悬停即弹菜单，
             // 但它被标记为放行，否则它的提示永远没机会显示。
             if (Program.ShellMenuOpen && !_menuOk.Contains(c)) { _cur = null; return; }
-            string t;
-            if (!_map.TryGetValue(c, out t)) return;
+            TipEntry e;
+            if (!_map.TryGetValue(c, out e)) return;
             Form host = c.FindForm();
             if (host == null || host.IsDisposed) return;
-            ShowBar(host, t);
+            // 筛选架本身只有一条，任何窗口内覆盖层都会盖住卡片；改用窗口外的小气泡
+            if (host is CullTrayForm)
+            {
+                ShowOutside(host, e.Title ?? "", e.Meta);
+                return;
+            }
+            string title = e.Title ?? "";
+            string meta = e.Meta;
+            // 兼容旧用法：标题里含 \n 时拆成 标题/元信息 两行
+            if (string.IsNullOrEmpty(meta))
+            {
+                int nl = title.IndexOf('\n');
+                if (nl >= 0) { meta = title.Substring(nl + 1); title = title.Substring(0, nl); }
+            }
+            ShowBar(host, c, title, meta);
         }
 
-        // 宿主窗口底部提示条：纯子控件、不创建顶层窗口、不接收焦点
-        internal static void ShowBar(Form host, string text)
+        // 显示覆盖提示：ctl 为当前悬停控件（决定是否上移，可为 null）
+        internal static void ShowBar(Form host, Control ctl, string title, string meta)
         {
             if (host == null || host.IsDisposed) return;
-            if (_bar == null || _bar.IsDisposed || _host != host)
+            if (_barForm == null || _barForm.IsDisposed)
             {
                 DetachBar();
-                _host = host;
-                _bar = new SmoothLabel
-                {
-                    AutoSize = false,
-                    AutoEllipsis = true,
-                    Height = BarH,
-                    TextAlign = ContentAlignment.MiddleLeft,
-                    BackColor = Config.ListHdbg,
-                    ForeColor = Config.FgDir,
-                    Font = new Font(Config.FontName, 8f),
-                    Padding = new Padding(8, 0, 8, 0),
-                    Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom,
-                    Visible = false,
-                };
-                host.Controls.Add(_bar);
+                _barForm = new HintOverlay();
             }
-            _bar.Text = (text ?? "").Replace('\r', ' ').Replace('\n', ' ');
-            _bar.Size = new Size(Math.Max(0, host.ClientSize.Width), BarH);
-            _bar.Location = new Point(0, Math.Max(0, host.ClientSize.Height - BarH));
-            _bar.Visible = true;
-            _bar.BringToFront();
-            Program.DebugLog("[tip] show host=" + host.GetType().Name + " text=" + _bar.Text
-                + " bounds=" + _bar.Bounds + " vis=" + _bar.Visible);
+            _host = host; _lastCtl = ctl; _lastTitle = title; _lastMeta = meta;
+            _barForm.Present(host, ctl, title, meta);
+            StartFollow();
+        }
+
+        // 窄条窗口（筛选架）的提示：放在窗口下方/上方空白处，完全不盖自身卡片
+        private static void ShowOutside(Form host, string title, string meta)
+        {
+            if (_extTip == null || _extTip.IsDisposed) _extTip = new TipForm();
+            string t = title ?? "";
+            if (string.IsNullOrEmpty(meta))
+            {
+                int nl = t.IndexOf('\n');
+                if (nl >= 0) { meta = t.Substring(nl + 1); t = t.Substring(0, nl); }
+            }
+            _extTip.SetText(string.IsNullOrEmpty(meta) ? t : t + "\n" + meta);
+            Rectangle r = host.Bounds;
+            Rectangle wa = Screen.FromRectangle(r).WorkingArea;
+            int x = r.Left + (r.Width - _extTip.Width) / 2;
+            int y = r.Bottom + Dpi.S(6);
+            if (y + _extTip.Height > wa.Bottom) y = r.Top - _extTip.Height - Dpi.S(6);
+            x = Math.Max(wa.Left + 2, Math.Min(x, wa.Right - _extTip.Width - 2));
+            _extTip.Location = new Point(x, Math.Max(wa.Top + 2, y));
+            if (_barForm != null && !_barForm.IsDisposed) _barForm.Dismiss();
+            _extTip.ShowTip();
+        }
+
+        // 宿主移动（列表拖动/换位）时浮条跟着走；宿主不可见即停止跟随
+        private static void StartFollow()
+        {
+            if (_follow == null)
+            {
+                _follow = new Timer { Interval = 200 };
+                _follow.Tick += (s, e) =>
+                {
+                    if (_host == null || _host.IsDisposed || !_host.Visible
+                        || _barForm == null || _barForm.IsDisposed || !_barForm.IsShowing)
+                    {
+                        _follow.Stop();
+                        return;
+                    }
+                    _barForm.Present(_host, _lastCtl, _lastTitle, _lastMeta);
+                };
+            }
+            _follow.Stop();
+            _follow.Start();
         }
 
         // 一次性反馈提示（如"已复制文件"）：显示 ms 后自动收起。
@@ -299,7 +603,7 @@ namespace HoverExplorer
         private static Form _autoHideHost;
         internal static void ShowBarTimed(Form host, string text, int ms)
         {
-            ShowBar(host, text);
+            ShowBar(host, null, text, "");
             _autoHideHost = host;
             _autoHideText = (text ?? "").Replace('\r', ' ').Replace('\n', ' ');
             if (_autoHide == null)
@@ -312,8 +616,8 @@ namespace HoverExplorer
                     var t = _autoHideText;
                     _autoHideHost = null; _autoHideText = null;
                     if (h == null || h.IsDisposed || t == null) return;
-                    if (_host != h || _bar == null || _bar.IsDisposed || !_bar.Visible) return;
-                    if (_bar.Text != t) return;   // 已被悬停提示覆盖 → 不关
+                    if (_host != h || _barForm == null || _barForm.IsDisposed || !_barForm.IsShowing) return;
+                    if (_barForm.CurrentText != t) return;   // 已被悬停提示覆盖 → 不关
                     HideBar(h);
                 };
             }
@@ -324,19 +628,16 @@ namespace HoverExplorer
 
         private static void DetachBar()
         {
-            if (_bar == null) return;
-            // 宿主窗口可能正在销毁，子控件集合已不可用：清理失败也不能影响窗口关闭
+            if (_barForm == null) return;
+            // 宿主窗口可能正在销毁：清理失败也不能影响窗口关闭
             try
             {
-                if (!_bar.IsDisposed)
-                {
-                    if (_bar.Parent != null) _bar.Parent.Controls.Remove(_bar);
-                    _bar.Dispose();
-                }
+                if (!_barForm.IsDisposed) _barForm.Dispose();
             }
             catch { }
-            _bar = null;
+            _barForm = null;
             _host = null;
+            _lastCtl = null;
         }
 
         internal static void HideBar() { HideBar(null); }
@@ -346,31 +647,29 @@ namespace HoverExplorer
         {
             if (_autoHideHost == null) return false;
             if (host != null && _autoHideHost != host) return false;
-            return _bar != null && !_bar.IsDisposed && _bar.Visible && _bar.Text == _autoHideText;
+            return _barForm != null && !_barForm.IsDisposed && _barForm.IsShowing && _barForm.CurrentText == _autoHideText;
         }
 
         internal static void HideBar(Form host)
         {
             if (host != null && _host != host) return;   // 只收起属于该窗口的提示条
             bool blocked = TimedTipActive(host);
-            Program.DebugLog("[tip] hide host=" + (host == null ? "null" : host.GetType().Name)
-                + " text=" + (_bar == null || _bar.IsDisposed ? "null" : _bar.Text)
-                + " blocked=" + blocked);
             if (blocked) return;
             _timer.Stop();
-            if (_bar != null && !_bar.IsDisposed) _bar.Visible = false;
+            if (_follow != null) _follow.Stop();
+            if (_barForm != null && !_barForm.IsDisposed) _barForm.Dismiss();
+            if (_extTip != null && !_extTip.IsDisposed) _extTip.HideTip();
         }
 
         // 真正离开按钮 / 菜单关闭时主动结束指定文案的定时提示，不影响之后出现的"已复制X"
         internal static void EndTimedTip(Form host, string text)
         {
             if (host == null || host.IsDisposed || _host != host || _autoHideHost != host) return;
-            if (_bar == null || _bar.IsDisposed || !_bar.Visible) return;
+            if (_barForm == null || _barForm.IsDisposed || !_barForm.IsShowing) return;
             string t = (text ?? "").Replace('\r', ' ').Replace('\n', ' ');
-            if (_bar.Text != t) return;
+            if (_barForm.CurrentText != t) return;
             if (_autoHide != null) _autoHide.Stop();
             _autoHideHost = null; _autoHideText = null;
-            Program.DebugLog("[tip] end host=" + host.GetType().Name + " text=" + t);
             HideBar(host);
         }
 
@@ -379,8 +678,8 @@ namespace HoverExplorer
             _timer.Stop();
             _cur = null;
             // 复制反馈等定时提示在其时长内不被"移开/按下"提前收起，保证显示满 1000ms
-            if (_autoHideHost != null && _bar != null && !_bar.IsDisposed
-                && _bar.Visible && _bar.Text == _autoHideText) return;
+            if (_autoHideHost != null && _barForm != null && !_barForm.IsDisposed
+                && _barForm.IsShowing && _barForm.CurrentText == _autoHideText) return;
             HideBar();
         }
 
@@ -415,6 +714,245 @@ namespace HoverExplorer
     // 自管偏移滚动：viewport（本体，固定可视区）+ content（内容层，容纳全部行，Y=-offset 偏移）。
     // 不用 AutoScroll：隐藏原生滚动条（ShowScrollBar）会断掉 Scroll 事件链路（滑块钉在顶部不动），
     // 且每次滚动布局反复显隐滚动条造成卡顿。滚轮走 OnMouseWheel + 15ms 缓动动画（平滑滚动）。
+    // 列表面板图片背景：把当前图按 cover 裁切铺满视口并做盒式模糊，
+    // 结果按 (路径|模糊度|尺寸) 缓存，避免每帧/每行重算。图片用内存流加载，不锁文件。
+    // Config.ListBgImage 既可以是单张图片，也可以是文件夹：文件夹时枚举其中图片循环播放。
+    internal static class ListBgPainter
+    {
+        private static Image _cache;
+        private static string _key;
+        private static readonly object _lock = new object();
+        // 斑马/底色遮罩透明度：越低越透出图片，越高越接近纯色（保证文字可读）。
+        // 由 Config.ListBgVeil 提供（默认 150）；即时生效，不参与模糊缓存键
+        private static int VeilAlpha { get { return Math.Max(0, Math.Min(255, Config.ListBgVeil)); } }
+        internal static readonly string[] ImgExts = { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp" };
+        private static string[] _files;            // 文件夹模式：按自然序排好的图片路径
+        private static string _filesDir;           // _files 对应的文件夹
+        private static int _index;                 // 当前图片在 _files 中的下标
+
+        // 当前应显示的图片路径（文件夹模式下取 _files[_index]，单图模式直接返回路径）
+        internal static string CurrentPath
+        {
+            get
+            {
+                string p = Config.ListBgImage;
+                if (string.IsNullOrEmpty(p)) return null;
+                if (Directory.Exists(p))
+                {
+                    EnsureFiles(p);
+                    if (_files == null || _files.Length == 0) return null;
+                    return _files[_index % _files.Length];
+                }
+                return File.Exists(p) ? p : null;
+            }
+        }
+
+        internal static bool Active { get { return CurrentPath != null; } }
+
+        private static void EnsureFiles(string dir)
+        {
+            if (_files != null && _filesDir == dir) return;
+            _filesDir = dir;
+            _files = null;
+            try
+            {
+                var list = Directory.GetFiles(dir)
+                    .Where(f => ImgExts.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                    .ToList();
+                list.Sort((a, b) => NativeMethods.StrCmpLogicalW(Path.GetFileName(a), Path.GetFileName(b)));
+                _files = list.Count > 0 ? list.ToArray() : null;
+            }
+            catch { _files = null; }
+            if (_files != null && _index >= _files.Length) _index = 0;
+        }
+
+        internal static void Invalidate()
+        {
+            lock (_lock)
+            {
+                if (_cache != null) { _cache.Dispose(); _cache = null; }
+                _key = null;
+            }
+            // 文件夹内容可能变化，强制下次重新枚举
+            _files = null;
+            _filesDir = null;
+        }
+
+        // 切到下一张/上一张（dir=+1/-1），循环；返回是否真的切换（多图文件夹才有效）。
+        // 切换后清缓存并同步重绘所有存活面板，让整面板换成新图。
+        internal static bool Cycle(int dir)
+        {
+            string p = Config.ListBgImage;
+            if (string.IsNullOrEmpty(p) || !Directory.Exists(p)) return false;
+            EnsureFiles(p);
+            if (_files == null || _files.Length < 2) return false;
+            _index = ((_index + dir) % _files.Length + _files.Length) % _files.Length;
+            Invalidate();
+            Program.RefreshBgPanels();
+            return true;
+        }
+
+        // 列表打开时按配置推进一张；仅在"没有其他列表面板正开着"时触发（即打开首个根列表），
+        // 否则打开子列表会把上级列表一起换图，体验割裂。由 OnShown 首次显示调用。
+        internal static void OnListOpen(PopupForm opener)
+        {
+            if (!Config.ListBgOnOpen) return;
+            if (Program.HasOtherVisiblePanel(opener)) return;
+            string p = Config.ListBgImage;
+            if (string.IsNullOrEmpty(p) || !Directory.Exists(p)) return;
+            EnsureFiles(p);
+            if (_files == null || _files.Length < 2) return;
+            _index = (_index + 1) % _files.Length;
+            Invalidate();
+            Program.RefreshBgPanels();
+        }
+
+        internal static Image Get(int w, int h)
+        {
+            string path = CurrentPath;
+            if (path == null || w <= 0 || h <= 0) return null;
+            int blur = Math.Max(0, Math.Min(40, Config.ListBgBlur));
+            string key = path + "|" + blur + "|" + w + "x" + h;
+            lock (_lock)
+            {
+                if (_key == key && _cache != null) return _cache;
+                Image next = Build(path, blur, w, h);
+                if (_cache != null && !ReferenceEquals(_cache, next)) _cache.Dispose();
+                _cache = next;
+                _key = key;
+                return _cache;
+            }
+        }
+
+        // 在控件客户区绘制背景切片：整面板共用一张"面板尺寸"的模糊图（Get(panel.W, panel.H)），
+        // 按控件在 PopupForm 中的位置(ox,oy)取对应区域，从而图片贯穿标题/排序栏、列表、状态栏整个面板。
+        // veil = 叠加的半透明底色（斑马/列表底色），保证文字可读。
+        internal static bool DrawPanel(Graphics g, Rectangle rect, Control ctl, Color veil)
+        {
+            Size panel = Size.Empty;
+            int ox = 0, oy = 0;
+            for (Control p = ctl; p != null; p = p.Parent)
+            {
+                if (p is PopupForm) { panel = p.ClientSize; break; }
+                ox += p.Left; oy += p.Top;
+            }
+            if (panel.IsEmpty) return false;
+            Color solid = veil.A == 0 ? Config.ListBg : veil;
+            Image img = Get(panel.Width, panel.Height);
+            if (img == null)
+            {
+                using (var b = new SolidBrush(solid)) g.FillRectangle(b, rect);
+                return true;
+            }
+            // 目标 rect 位于控件客户区(相对 ox,oy 偏移后的面板坐标)，从整面板图取对应块
+            int srcX = Math.Max(0, ox + rect.X);
+            int srcY = Math.Max(0, oy + rect.Y);
+            int dstX = rect.X + (srcX - (ox + rect.X));
+            int dstY = rect.Y + (srcY - (oy + rect.Y));
+            int w = Math.Min(rect.Right - dstX, img.Width - srcX);
+            int h = Math.Min(rect.Bottom - dstY, img.Height - srcY);
+            if (w > 0 && h > 0)
+                g.DrawImage(img, new Rectangle(dstX, dstY, w, h),
+                    new Rectangle(srcX, srcY, w, h), GraphicsUnit.Pixel);
+            // 超出整面板图的边缘区域补实色（正常不会触发，仅防越界）
+            if (dstX > rect.X)
+                using (var b = new SolidBrush(solid)) g.FillRectangle(b, rect.X, rect.Y, dstX - rect.X, rect.Height);
+            if (dstY > rect.Y)
+                using (var b = new SolidBrush(solid)) g.FillRectangle(b, rect.X, rect.Y, rect.Width, dstY - rect.Y);
+            if (dstX + w < rect.Right)
+                using (var b = new SolidBrush(solid)) g.FillRectangle(b, dstX + w, rect.Y, rect.Right - (dstX + w), rect.Height);
+            if (dstY + h < rect.Bottom)
+                using (var b = new SolidBrush(solid)) g.FillRectangle(b, rect.X, dstY + h, rect.Width, rect.Bottom - (dstY + h));
+            using (var v = new SolidBrush(Color.FromArgb(VeilAlpha, solid)))
+                g.FillRectangle(v, rect);
+            return true;
+        }
+
+        private static Image Build(string path, int blur, int w, int h)
+        {
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                using (var ms = new MemoryStream(bytes))
+                using (var src = Image.FromStream(ms))
+                {
+                    double sc = Math.Max((double)w / src.Width, (double)h / src.Height);
+                    int sw = Math.Max(1, (int)Math.Round(w / sc));
+                    int sh = Math.Max(1, (int)Math.Round(h / sc));
+                    int sx = Math.Max(0, (src.Width - sw) / 2);
+                    int sy = Math.Max(0, (src.Height - sh) / 2);
+                    var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(src, new Rectangle(0, 0, w, h), new Rectangle(sx, sy, sw, sh), GraphicsUnit.Pixel);
+                    }
+                    if (blur > 0) BoxBlur(bmp, blur);
+                    return bmp;
+                }
+            }
+            catch { return null; }
+        }
+
+        // 三遍水平+垂直盒式模糊（近似高斯），直接操作 32bpp ARGB 字节，缓存尺寸下仅几毫秒
+        private static void BoxBlur(Bitmap bmp, int radius)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            int stride = data.Stride;
+            byte[] a = new byte[stride * h];
+            byte[] b = new byte[stride * h];
+            Marshal.Copy(data.Scan0, a, 0, a.Length);
+            for (int pass = 0; pass < 3; pass++)
+            {
+                BlurH(a, b, w, h, stride, radius);
+                BlurV(b, a, w, h, stride, radius);
+            }
+            Marshal.Copy(a, 0, data.Scan0, a.Length);
+            bmp.UnlockBits(data);
+        }
+
+        private static int Clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+        private static void BlurH(byte[] src, byte[] dst, int w, int h, int stride, int r)
+        {
+            int win = 2 * r + 1;
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * stride;
+                int bb = 0, gg = 0, rr = 0;
+                for (int k = -r; k <= r; k++) { int x = Clamp(k, 0, w - 1), p = row + x * 4; bb += src[p]; gg += src[p + 1]; rr += src[p + 2]; }
+                for (int x = 0; x < w; x++)
+                {
+                    int q = row + x * 4;
+                    dst[q] = (byte)(bb / win); dst[q + 1] = (byte)(gg / win); dst[q + 2] = (byte)(rr / win); dst[q + 3] = src[q + 3];
+                    int xo = Clamp(x - r, 0, w - 1), xi = Clamp(x + r + 1, 0, w - 1);
+                    int po = row + xo * 4, pi = row + xi * 4;
+                    bb += src[pi] - src[po]; gg += src[pi + 1] - src[po + 1]; rr += src[pi + 2] - src[po + 2];
+                }
+            }
+        }
+
+        private static void BlurV(byte[] src, byte[] dst, int w, int h, int stride, int r)
+        {
+            int win = 2 * r + 1;
+            for (int x = 0; x < w; x++)
+            {
+                int col = x * 4;
+                int bb = 0, gg = 0, rr = 0;
+                for (int k = -r; k <= r; k++) { int y = Clamp(k, 0, h - 1), p = y * stride + col; bb += src[p]; gg += src[p + 1]; rr += src[p + 2]; }
+                for (int y = 0; y < h; y++)
+                {
+                    int q = y * stride + col;
+                    dst[q] = (byte)(bb / win); dst[q + 1] = (byte)(gg / win); dst[q + 2] = (byte)(rr / win); dst[q + 3] = src[q + 3];
+                    int yo = Clamp(y - r, 0, h - 1), yi = Clamp(y + r + 1, 0, h - 1);
+                    int po = yo * stride + col, pi = yi * stride + col;
+                    bb += src[pi] - src[po]; gg += src[pi + 1] - src[po + 1]; rr += src[pi + 2] - src[po + 2];
+                }
+            }
+        }
+    }
+
     internal class SlimScrollPanel : Panel
     {
         private readonly Panel _content;
@@ -434,7 +972,16 @@ namespace HoverExplorer
             Controls.Add(_content);
         }
 
-        private class ContentPanel : Panel { public ContentPanel() { DoubleBuffered = true; } }
+        private class ContentPanel : Panel
+        {
+            public ContentPanel() { DoubleBuffered = true; }
+            protected override void OnPaintBackground(PaintEventArgs e)
+            {
+                if (ListBgPainter.Active)
+                    ListBgPainter.DrawPanel(e.Graphics, ClientRectangle, this, Config.ListBg);
+                else base.OnPaintBackground(e);
+            }
+        }
 
         public Panel Content { get { return _content; } }
         public int ContentScrollPos { get { return _offset; } }
@@ -484,7 +1031,22 @@ namespace HoverExplorer
         {
             _offset = Clamp(v);
             _content.Location = new Point(0, -_offset);
+            // 图片背景按"行在面板中的当前屏幕位置"取切片，行的屏幕位置随 _offset 变化。
+            // 平移 _content 时 Windows 只把子窗口旧像素位块搬移、仅失效上下露出的边缘带，
+            // 中间行仍带着旧位置的旧切片；随后异步重绘又把它们弹回正确位置——这就是"图片跳动"。
+            // 同步重绘内容层与所有可见行（Windows 自动裁剪到视口），每帧切片都对应同一 _offset。
+            if (ListBgPainter.Active && _content.IsHandleCreated)
+                NativeMethods.RedrawWindow(_content.Handle, IntPtr.Zero, IntPtr.Zero,
+                    NativeMethods.RDW_INVALIDATE | NativeMethods.RDW_ERASE |
+                    NativeMethods.RDW_ALLCHILDREN | NativeMethods.RDW_UPDATENOW);
             if (ScrollChanged != null) ScrollChanged(this, EventArgs.Empty);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (ListBgPainter.Active)
+                ListBgPainter.DrawPanel(e.Graphics, ClientRectangle, this, Config.ListBg);
+            else base.OnPaintBackground(e);
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -555,6 +1117,495 @@ namespace HoverExplorer
         // 序号叠加：指针悬停某行时在该行图标位显示 1 起行号（与行内操作按钮同生共死），
         // 移开行即恢复图标。只改绘制层：名称/搜索/中间省略/图标缓存都不受影响
         public bool ShowIndex;
+        // 多选模式：所有行开头（原序号/图标位）常驻复选框；勾选态跟随 Selected
+        public bool ShowCheckBox;
+        // 指针停在本行序号位：非多选模式也在该位临时显示复选框（替代行号）
+        public bool IndexHover;
+        // 序号/复选框槽区域（行首图标位），用于判定指针是否移到序号位置
+        public Rectangle IndexSlotRect()
+        {
+            int x = Config.RowSwapSides ? SplitX + Dpi.S(1) : Dpi.S(2);
+            return new Rectangle(x, 0, Dpi.S(20), Height);
+        }
+        // 图标瓦片：悬停右下角显示复选框（顶部/左右缘是触发带，右下角名称区安全），
+        // 点击=勾选该瓦片；勾选后常驻显示复选框
+        public bool TileCheckHover;
+        public Rectangle TileCheckRect()
+        {
+            return new Rectangle(Width - Dpi.S(24), Height - Dpi.S(22), Dpi.S(24), Dpi.S(22));
+        }
+        // 批量改名预览：非 null 时名称区改为"旧名(划线) → 新名"两行紧凑绘制；BatchBad=冲突/非法
+        public string BatchNewName;
+        public bool BatchBad;
+        // 图标预览模式：瓦片绘制（大缩略图 + 名称），触发区走设置中的"大图标触发位置"
+        public bool TileMode;
+        public Image TileThumb;
+        public int TileThumbPx;
+        public int OriginalLeft;       // 过滤收拢前的原位（图标模式下网格坐标）
+        private bool _tileThumbLoaded;
+        private bool _tileDurRequested;
+        // 缩略图缓存 + 后台低并发加载队列：Shell 取图（解码大图）可能耗时几百毫秒，
+        // 绝不能在 OnPaint/UI 线程同步调用，否则图片一多就卡死。
+        // key="完整路径|像素"，null 也入缓存（避免反复尝试失败文件）
+        private static readonly Dictionary<string, Image> _tileThumbCache =
+            new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _tileThumbLock = new object();
+        private static readonly Queue<TileThumbJob> _tileThumbQueue = new Queue<TileThumbJob>();
+        private static readonly HashSet<string> _tileThumbQueued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static int _tileThumbWorkers;
+        private const int TileThumbMaxWorkers = 2;
+        private const int TileThumbQueueLimit = 160;
+
+        // 视频时长缓存 + 后台单线程队列：图标模式封面顶部角标用。
+        // 走 Shell 属性 System.Media.Duration（不阻塞 UI，不启动 ffmpeg）；读不到留空不画角标。
+        private class TileDurJob
+        {
+            public string Full;
+            public RowLabel Row;
+        }
+        private static readonly Dictionary<string, string> _tileDurCache =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object _tileDurLock = new object();
+        private static readonly Queue<TileDurJob> _tileDurQueue = new Queue<TileDurJob>();
+        private static readonly HashSet<string> _tileDurQueued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static int _tileDurWorker;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint cProps);
+            [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);
+            [PreserveSig] int GetValue(ref PROPERTYKEY key, IntPtr pv);
+            [PreserveSig] int SetValue(ref PROPERTYKEY key, IntPtr pv);
+            [PreserveSig] int Commit();
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+        private static extern void SHGetPropertyStoreFromParsingName(string pszPath, IntPtr pbc, uint flags,
+            ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore ppv);
+
+        [DllImport("ole32.dll", PreserveSig = true)]
+        private static extern int PropVariantClear(IntPtr pvar);
+
+        [DllImport("ole32.dll")]
+        private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+
+        [DllImport("ole32.dll")]
+        private static extern void CoUninitialize();
+
+        // 读 Shell 媒体时长属性（PKEY_Media_Duration=100ns），返回 ticks；失败返回 0
+        private static long ReadShellDurationTicks(string path)
+        {
+            IPropertyStore store = null;
+            try
+            {
+                Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+                SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 0, ref iid, out store);
+                if (store == null) return 0;
+                var key = new PROPERTYKEY { fmtid = new Guid("64440490-4C8B-11D1-8B70-080036B11A03"), pid = 3 };
+                IntPtr pv = Marshal.AllocHGlobal(32);
+                try
+                {
+                    for (int i = 0; i < 32; i++) Marshal.WriteByte(pv, i, 0);
+                    if (store.GetValue(ref key, pv) != 0) return 0;
+                    ushort vt = (ushort)Marshal.ReadInt16(pv, 0);
+                    if (vt == 21)   // VT_UI8
+                    {
+                        ulong u = (ulong)Marshal.ReadInt64(pv, 8);
+                        return u > (ulong)long.MaxValue ? 0 : (long)u;
+                    }
+                    if (vt == 20) return Marshal.ReadInt64(pv, 8);   // VT_I8
+                    if (vt == 19) return (uint)Marshal.ReadInt32(pv, 8);   // VT_UI4
+                    return 0;
+                }
+                finally { PropVariantClear(pv); Marshal.FreeHGlobal(pv); }
+            }
+            catch { return 0; }
+            finally { if (store != null) { try { Marshal.ReleaseComObject(store); } catch { } } }
+        }
+
+        // Shell 属性缺失时的兜底：仅对 MP4/MOV 走容器头 mvhd 快速解析（不启动 ffmpeg）
+        private static long FallbackVideoDurationTicks(string path)
+        {
+            string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+            if (ext != ".mp4" && ext != ".m4v" && ext != ".mov") return 0;
+            try
+            {
+                double? ms = MediaPreview.EstimateDurationMs(path);
+                if (ms.HasValue && ms.Value > 0) return (long)(ms.Value * 10000.0);
+            }
+            catch { }
+            return 0;
+        }
+
+        private static Font _tileDurFont;
+        private static float _tileDurFontSize;
+        private static Font TileDurationFont()
+        {
+            float sz = Math.Max(6.5f, Config.FontSize - 1.5f);
+            if (_tileDurFont == null || _tileDurFontSize != sz)
+            {
+                if (_tileDurFont != null) _tileDurFont.Dispose();
+                _tileDurFont = new Font(Config.FontName, sz, FontStyle.Bold);
+                _tileDurFontSize = sz;
+            }
+            return _tileDurFont;
+        }
+
+        private bool IsVideoFile()
+        {
+            return !IsDir && !string.IsNullOrEmpty(Full) && Config.VideoExts.Contains(Path.GetExtension(Full));
+        }
+
+        private void EnsureTileDuration()
+        {
+            if (_tileDurRequested || !TileMode || !IsVideoFile()) { _tileDurRequested = true; return; }
+            _tileDurRequested = true;
+            string path = Full;
+            lock (_tileDurLock)
+            {
+                if (_tileDurCache.ContainsKey(path)) return;
+                if (_tileDurQueued.Contains(path) || _tileDurQueue.Count >= TileThumbQueueLimit) return;
+                _tileDurQueued.Add(path);
+                _tileDurQueue.Enqueue(new TileDurJob { Full = path, Row = this });
+                if (_tileDurWorker > 0) return;
+                _tileDurWorker = 1;
+            }
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { TileDurationWorker(); });
+        }
+
+        private static void TileDurationWorker()
+        {
+            bool com = false;
+            try { com = CoInitializeEx(IntPtr.Zero, 0) >= 0; } catch { }
+            try
+            {
+                while (true)
+                {
+                    TileDurJob job;
+                    lock (_tileDurLock)
+                    {
+                        if (_tileDurQueue.Count == 0) return;
+                        job = _tileDurQueue.Dequeue();
+                        _tileDurQueued.Remove(job.Full);
+                    }
+                    string txt = "";
+                    try
+                    {
+                        long ticks = ReadShellDurationTicks(job.Full);
+                        if (ticks <= 0) ticks = FallbackVideoDurationTicks(job.Full);
+                        if (ticks > 0) txt = MediaPreview.Fmt(TimeSpan.FromTicks(ticks));
+                    }
+                    catch { }
+                    lock (_tileDurLock)
+                    {
+                        if (_tileDurCache.Count >= 600) _tileDurCache.Clear();
+                        _tileDurCache[job.Full] = txt;
+                    }
+                    if (txt.Length == 0) continue;
+                    var row = job.Row;
+                    try
+                    {
+                        if (row != null && !row.IsDisposed && row.IsHandleCreated && row.TileMode &&
+                            string.Equals(row.Full, job.Full, StringComparison.OrdinalIgnoreCase))
+                            row.BeginInvoke(new Action(delegate
+                            {
+                                if (!row.IsDisposed && row.TileMode &&
+                                    string.Equals(row.Full, job.Full, StringComparison.OrdinalIgnoreCase))
+                                    row.Invalidate();
+                            }));
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (com) { try { CoUninitialize(); } catch { } }
+                lock (_tileDurLock)
+                {
+                    _tileDurWorker = 0;
+                    if (_tileDurQueue.Count > 0)
+                    {
+                        _tileDurWorker = 1;
+                        System.Threading.ThreadPool.QueueUserWorkItem(delegate { TileDurationWorker(); });
+                    }
+                }
+            }
+        }
+
+        // 封面顶部时长角标：深色半透明圆角底 + 白字，贴封面左上角
+        private static void DrawTileDurationBadge(Graphics g, Rectangle cover, string txt)
+        {
+            try
+            {
+                var f = TileDurationFont();
+                var sf = StringFormat.GenericTypographic;
+                float tw = g.MeasureString(txt, f, 1000, sf).Width;
+                float th = f.GetHeight(g);
+                int padX = Dpi.S(3), padY = Dpi.S(1);
+                float bw = (float)Math.Ceiling(tw) + padX * 2;
+                float bh = (float)Math.Ceiling(th) + padY * 2;
+                float bx = cover.Left + Dpi.S(3);
+                float by = cover.Top + Dpi.S(3);
+                if (bx + bw > cover.Right) bx = Math.Max(cover.Left, cover.Right - bw);
+                if (by + bh > cover.Bottom) by = Math.Max(cover.Top, cover.Bottom - bh);
+                var old = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var path = RoundRect(new RectangleF(bx, by, bw, bh), 3f))
+                using (var bg = new SolidBrush(Color.FromArgb(150, 0, 0, 0)))
+                    g.FillPath(bg, path);
+                using (var tb = new SolidBrush(Color.White))
+                    g.DrawString(txt, f, tb, bx + padX, by + padY, sf);
+                g.SmoothingMode = old;
+            }
+            catch { }
+        }
+
+        private class TileThumbJob
+        {
+            public string Full;
+            public int Px;
+            public bool IsDir;
+            public bool ThumbOnly;   // 图片=True(仅真缩略图)；视频=False(ResizeToFit 取首帧)
+            public RowLabel Row;
+        }
+
+        private static string TileThumbKey(string full, int px, bool isDir, bool thumbOnly)
+        {
+            return isDir ? (full + "|dir") : (full + "|" + px + "|" + (thumbOnly ? "t" : "r"));
+        }
+
+        private static bool TryCachedTileThumb(string key, out Image img)
+        {
+            lock (_tileThumbLock) return _tileThumbCache.TryGetValue(key, out img);
+        }
+
+        internal void EnsureTileThumb()
+        {
+            if (!TileMode || _tileThumbLoaded || string.IsNullOrEmpty(Full) || TileThumbPx <= 0)
+            {
+                _tileThumbLoaded = true;
+                return;
+            }
+            string ext = Path.GetExtension(Full);
+            bool isImg = Config.ImgExts.Contains(ext) || Config.IcoExts.Contains(ext);
+            bool isVideo = !IsDir && Config.VideoExts.Contains(ext);
+            if (!IsDir && !isImg && !isVideo)
+            {
+                _tileThumbLoaded = true;
+                return;
+            }
+            // 文件夹走带透明通道的大图标列表；图片取真缩略图；视频用 ResizeToFit 取首帧
+            bool thumbOnly = isImg;
+            string key = TileThumbKey(Full, TileThumbPx, IsDir, thumbOnly);
+            Image cached;
+            if (TryCachedTileThumb(key, out cached))
+            {
+                _tileThumbLoaded = true;
+                if (cached != null) TileThumb = cached;
+                return;
+            }
+            // 未命中：先排队等后台加载，绘制层用已有小图标顶上，UI 线程零阻塞
+            QueueTileThumb(this, thumbOnly);
+        }
+
+        private static void QueueTileThumb(RowLabel row, bool thumbOnly)
+        {
+            string key = TileThumbKey(row.Full, row.TileThumbPx, row.IsDir, thumbOnly);
+            lock (_tileThumbLock)
+            {
+                if (_tileThumbQueued.Contains(key)) return;
+                if (_tileThumbQueue.Count >= TileThumbQueueLimit) return;
+                _tileThumbQueued.Add(key);
+                _tileThumbQueue.Enqueue(new TileThumbJob
+                {
+                    Full = row.Full, Px = row.TileThumbPx, IsDir = row.IsDir,
+                    ThumbOnly = thumbOnly, Row = row
+                });
+                if (_tileThumbWorkers >= TileThumbMaxWorkers) return;
+                _tileThumbWorkers++;
+            }
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { TileThumbWorker(); });
+        }
+
+        private static void TileThumbWorker()
+        {
+            try
+            {
+                while (true)
+                {
+                    TileThumbJob job;
+                    lock (_tileThumbLock)
+                    {
+                        if (_tileThumbQueue.Count == 0) return;
+                        job = _tileThumbQueue.Dequeue();
+                        _tileThumbQueued.Remove(TileThumbKey(job.Full, job.Px, job.IsDir, job.ThumbOnly));
+                    }
+                    // 面板/行已销毁或已切换路径：跳过解码，省下磁盘与 CPU
+                    if (job.Row.IsDisposed || !job.Row.TileMode ||
+                        !string.Equals(job.Row.Full, job.Full, StringComparison.OrdinalIgnoreCase)) continue;
+                    Image got = null;
+                    try { got = job.IsDir ? PopupForm.GetLargeDirIcon(job.Full) : MediaPreview.ShellThumb(job.Full, job.Px, job.ThumbOnly); }
+                    catch { }
+                    string ck = TileThumbKey(job.Full, job.Px, job.IsDir, job.ThumbOnly);
+                    lock (_tileThumbLock)
+                    {
+                        if (_tileThumbCache.Count >= 600) _tileThumbCache.Clear();
+                        _tileThumbCache[ck] = got;
+                    }
+                    if (got == null) continue;
+                    var row = job.Row;
+                    try
+                    {
+                        if (!row.IsDisposed && row.IsHandleCreated && row.TileMode &&
+                            string.Equals(row.Full, job.Full, StringComparison.OrdinalIgnoreCase))
+                            row.BeginInvoke(new Action(delegate
+                            {
+                                if (row.IsDisposed || !row.TileMode ||
+                                    !string.Equals(row.Full, job.Full, StringComparison.OrdinalIgnoreCase)) return;
+                                row.TileThumb = got;
+                                row._tileThumbLoaded = true;
+                                row.Invalidate();
+                            }));
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                lock (_tileThumbLock) _tileThumbWorkers--;
+            }
+        }
+
+        // 图标模式触发区：与设置面板"触发区域 · 大图标视图"及资源管理器悬停高亮完全同源
+        // （TrigIcon* + TrigUnitIcon + 参考尺寸由 Program.InnerRect 统一换算，命中与描边一致）
+        internal Rectangle TileTriggerRect()
+        {
+            return Program.InnerRect(ClientRectangle, true);
+        }
+
+        private static List<string> SplitTileName(Graphics g, string s, Font f, float maxW, int maxLines)
+        {
+            var res = new List<string>();
+            if (string.IsNullOrEmpty(s)) return res;
+            if (maxLines <= 1 || TextRenderer.MeasureText(g, s, f, _measureMax, _measureFlags).Width <= maxW)
+            {
+                res.Add(MidEllipsis(g, s, f, maxW));
+                return res;
+            }
+            // 二分找第一行最长可容纳前缀（避免逐字 MeasureText 拖慢大列表首绘）
+            int lo = 1, hi = s.Length - 1, cut = 0;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (TextRenderer.MeasureText(g, s.Substring(0, mid), f, _measureMax, _measureFlags).Width <= maxW)
+                { cut = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            if (cut < 1) { res.Add(MidEllipsis(g, s, f, maxW)); return res; }
+            res.Add(s.Substring(0, cut));
+            res.Add(MidEllipsis(g, s.Substring(cut), f, maxW));
+            return res;
+        }
+
+        private void DrawTile(Graphics g)
+        {
+            EnsureTileThumb();
+            Rectangle r = ClientRectangle;
+            int iconH = Program.IconZoneHeight(r);
+            Image img = TileThumb ?? Icon;
+            Rectangle cover = Rectangle.Empty;
+            if (img != null)
+            {
+                int pad = Dpi.S(4);
+                int boxW = Math.Max(1, r.Width - pad * 2);
+                int boxH = Math.Max(1, iconH - Dpi.S(2));
+                float sc = Math.Min((float)boxW / img.Width, (float)boxH / img.Height);
+                int dw = Math.Max(1, (int)Math.Round(img.Width * sc));
+                int dh = Math.Max(1, (int)Math.Round(img.Height * sc));
+                var dest = new Rectangle(r.Left + (r.Width - dw) / 2, r.Top + (iconH - dh) / 2, dw, dh);
+                var oldInt = g.InterpolationMode;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(img, dest);
+                g.InterpolationMode = oldInt;
+                cover = dest;
+            }
+            // 视频文件：封面顶部叠加时长角标（后台读 Shell 属性，缓存后绘制；读不到不画）
+            if (!cover.IsEmpty && IsVideoFile())
+            {
+                EnsureTileDuration();
+                string dur;
+                lock (_tileDurLock) _tileDurCache.TryGetValue(Full ?? "", out dur);
+                if (!string.IsNullOrEmpty(dur)) DrawTileDurationBadge(g, cover, dur);
+            }
+            // 悬停时淡淡描出当前生效的大图标触发区，提示"停在这里才预览/展开"
+            if (ShowIndex)
+            {
+                Rectangle tz = TileTriggerRect();
+                tz.Inflate(-1, -1);
+                if (tz.Width > 4 && tz.Height > 4)
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var path = RoundRect(new RectangleF(tz.X, tz.Y, tz.Width, tz.Height), 5f))
+                    using (var pen = new Pen(Color.FromArgb(110, Config.ListAc)))
+                        g.DrawPath(pen, path);
+                }
+            }
+            // 名称最多两行居中；大小/日期等信息留给悬停 tooltip，避免瓦片被撑高
+            if (Config.IconPreviewShowNames)
+            {
+                int nameY = r.Top + iconH + Dpi.S(2);
+                int textW = Math.Max(8, r.Width - Dpi.S(4));
+                float lh = Font.GetHeight(g);
+                var lines = SplitTileName(g, Name, Font, textW, 2);
+                using (var b = new SolidBrush(ForeColor))
+                {
+                    for (int i = 0; i < lines.Count; i++)
+                    {
+                        float lw = TextRenderer.MeasureText(g, lines[i], Font, _measureMax, _measureFlags).Width;
+                        g.DrawString(lines[i], Font, b, r.Left + (r.Width - lw) / 2f, nameY + i * lh, StringFormat.GenericTypographic);
+                    }
+                }
+            }
+            // 悬停/已勾选：右下角复选框（样式与行首复选框一致）
+            if (TileCheckHover || Selected) DrawTileCheck(g);
+        }
+
+        // 瓦片右下角复选框（样式与行首 DrawCheckBox 一致，位置见 TileCheckRect）
+        private void DrawTileCheck(Graphics g)
+        {
+            var cr = TileCheckRect();
+            int sz = Dpi.S(14);
+            var r = new Rectangle(cr.X + (cr.Width - sz) / 2, cr.Y + (cr.Height - sz) / 2, sz, sz);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool chk = Selected;
+            Color border = chk ? Config.ListAc : Config.ListMu;
+            Color fill = chk ? Config.ListAc : Color.FromArgb(45, Config.ListMu);
+            using (var path = RoundRect(r, 3f))
+            {
+                using (var br = new SolidBrush(fill)) g.FillPath(br, path);
+                using (var pen = new Pen(border)) g.DrawPath(pen, path);
+            }
+            if (chk)
+            {
+                using (var pen = new Pen(Config.ListAcFg, 1.6f))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(r.Left + sz * 0.22f, r.Top + sz * 0.52f),
+                        new PointF(r.Left + sz * 0.42f, r.Top + sz * 0.72f),
+                        new PointF(r.Left + sz * 0.80f, r.Top + sz * 0.28f),
+                    });
+                }
+            }
+        }
 
         // 序号字体：固定 Courier New（等宽，与行字体区分便于扫读行号），
         // 比行字体小一号半（3 位数也要塞进 16~20px 图标槽），按字号缓存
@@ -572,14 +1623,78 @@ namespace HoverExplorer
             return _idxFont;
         }
 
-        // 图标位画序号（左对齐 20px 槽；淡色=ListMu 与大小文字同层级）
-        private void DrawIndex(Graphics g, int x)
+        // 图标位画序号：槽宽按位数实测自适应（3/4 位不再被 20px 硬槽裁掉），返回序号右边界供名称避让
+        private float DrawIndex(Graphics g, int x)
         {
             // GDI+ DrawString（与名称/大小同一渲染路径）：TextRenderer(GDI) 小字号下笔画粗粝显锯齿
             var f = IndexFont();
+            string txt = (RowIndex + 1).ToString();
+            float w = (float)Math.Ceiling(g.MeasureString(txt, f, PointF.Empty, StringFormat.GenericTypographic).Width) + 2;
             float ly = (Height - f.GetHeight(g)) / 2;
             using (var b = new SolidBrush(Config.ListMu))
-                g.DrawString((RowIndex + 1).ToString(), f, b, new RectangleF(x, ly, 20, f.GetHeight(g)), StringFormat.GenericTypographic);
+                g.DrawString(txt, f, b, new RectangleF(x, ly, w, f.GetHeight(g)), StringFormat.GenericTypographic);
+            return x + w;
+        }
+
+        // 行首复选框：占据原序号/图标槽，勾选态跟随 Selected；返回右边界供名称避让
+        private float DrawCheckBox(Graphics g, int x)
+        {
+            int sz = Dpi.S(14);
+            var r = new Rectangle(x, (Height - sz) / 2, sz, sz);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool chk = Selected;
+            Color border = chk ? Config.ListAc : Config.ListMu;
+            Color fill = chk ? Config.ListAc : Color.FromArgb(45, Config.ListMu);
+            using (var path = RoundRect(r, 3f))
+            {
+                using (var br = new SolidBrush(fill)) g.FillPath(br, path);
+                using (var pen = new Pen(border)) g.DrawPath(pen, path);
+            }
+            if (chk)
+            {
+                using (var pen = new Pen(Config.ListAcFg, 1.6f))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    g.DrawLines(pen, new[]
+                    {
+                        new PointF(r.Left + sz * 0.22f, r.Top + sz * 0.52f),
+                        new PointF(r.Left + sz * 0.42f, r.Top + sz * 0.72f),
+                        new PointF(r.Left + sz * 0.80f, r.Top + sz * 0.28f),
+                    });
+                }
+            }
+            return x + sz;
+        }
+
+        // 异常名称只用文字颜色提示，不再铺红底：深浅配色下都保持可读
+        private static Color BatchBadFg()
+        {
+            Color bg = Config.ListBg;
+            bool dark = (0.299 * bg.R + 0.587 * bg.G + 0.114 * bg.B) < 128;
+            return dark ? Color.FromArgb(255, 138, 138) : Color.FromArgb(200, 32, 32);
+        }
+
+        // 批量改名预览：旧名划线 + 新名两行紧凑绘制（行高仅 24px 左右，字号缩一档）
+        private void DrawBatchName(Graphics g, float x, float y, float maxW)
+        {
+            float fs = Math.Max(7f, Font.Size - 2.5f);
+            using (var f = new Font(Font.FontFamily, fs))
+            {
+                float lh = f.GetHeight(g);
+                Color c = BatchBad ? BatchBadFg() : ForeColor;
+                string old = MidEllipsis(g, Name, f, maxW);
+                using (var b = new SolidBrush(c))
+                {
+                    g.DrawString(old, f, b, x, y, StringFormat.GenericTypographic);
+                    float oldW = g.MeasureString(old, f, PointF.Empty, StringFormat.GenericTypographic).Width;
+                    using (var pen = new Pen(c))
+                        g.DrawLine(pen, x, y + lh * 0.6f, x + oldW, y + lh * 0.6f);
+                }
+                string nw = MidEllipsis(g, BatchNewName, f, maxW);
+                using (var hb = new SolidBrush(BatchBad ? BatchBadFg() : Color.FromArgb(253, 224, 71)))
+                    g.DrawString(nw, f, hb, x, y + lh, StringFormat.GenericTypographic);
+            }
         }
 
         // 名称单行中间省略："前半…后半"（Finder 风格，左 60% 右 40%），二分找最大保留字符数
@@ -647,13 +1762,17 @@ namespace HoverExplorer
         {
             var g = e.Graphics;
             Color baseBg = OrigBg.A == 0 ? BackColor : OrigBg;
-            using (var bg = new SolidBrush(baseBg))
-                g.FillRectangle(bg, ClientRectangle);
+            if (ListBgPainter.Active)
+                ListBgPainter.DrawPanel(g, ClientRectangle, this, baseBg);
+            else
+                using (var bg = new SolidBrush(baseBg))
+                    g.FillRectangle(bg, ClientRectangle);
             if (BackColor == OrigBg || BackColor.A == 0) return;
             var r = new RectangleF(1, 1, Math.Max(0, Width - 2), Math.Max(0, Height - 2));
             if (r.Width <= 0 || r.Height <= 0) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var path = RoundRect(r, Math.Min(6f, r.Height / 2f)))
+            float rad = TileMode ? 8f : Math.Min(6f, r.Height / 2f);
+            using (var path = RoundRect(r, rad))
             using (var hi = new SolidBrush(BackColor))
                 g.FillPath(hi, path);
         }
@@ -661,7 +1780,7 @@ namespace HoverExplorer
         // 大小指示条：圆角 + 横向渐变。淡端始终在远离名称的一侧 ——
         // 名称在右（互换布局）时左端淡，名称在左（默认布局）时右端淡。
         // 淡端用同色全透明，自动与斑马底 / 悬停底 / 选中底融合，不会插值出灰黑色。
-        private static void DrawSizeBar(Graphics g, RectangleF r, bool nameOnRight)
+        internal static void DrawSizeBar(Graphics g, RectangleF r, bool nameOnRight)
         {
             if (r.Width <= 0 || r.Height <= 0) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -678,7 +1797,8 @@ namespace HoverExplorer
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            TextPaint.Begin(e.Graphics);
+            if (TileMode) { DrawTile(e.Graphics); return; }
             // 互换布局=分栏：竖分隔线贯穿行，左栏画大小/子项数，右栏图标贴线、名称单行中间省略
             if (Config.RowSwapSides)
             {
@@ -718,7 +1838,17 @@ namespace HoverExplorer
                     // 图标紧贴分隔线右侧，名称自图标右侧起单行排布，放不下中间省略
                     int iconSz = Dpi.S(16);
                     float textX = split + Dpi.S(3);
-                    if (ShowIndex) { DrawIndex(g, split + Dpi.S(1)); textX = split + Dpi.S(3) + iconSz + Dpi.S(3); }
+                    if (ShowCheckBox || IndexHover)
+                    {
+                        float chkRight = DrawCheckBox(g, split + Dpi.S(1));
+                        textX = Math.Max(split + Dpi.S(3) + iconSz + Dpi.S(3), chkRight + Dpi.S(2));
+                    }
+                    else if (ShowIndex)
+                    {
+                        float idxRight = DrawIndex(g, split + Dpi.S(1));
+                        // 名称起点保留原图标槽位宽；序号位数多（3/4 位）时再右移，避免盖住序号
+                        textX = Math.Max(split + Dpi.S(3) + iconSz + Dpi.S(3), idxRight + Dpi.S(2));
+                    }
                     else if (Icon != null)
                     {
                         g.DrawImage(Icon, new Rectangle(split + Dpi.S(3), (Height - iconSz) / 2, iconSz, iconSz));
@@ -727,17 +1857,29 @@ namespace HoverExplorer
                     float maxW = bandX - Dpi.S(6) - textX;
                     if (maxW > 8)
                     {
-                        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                        TextPaint.Begin(g);
                         var sf = StringFormat.GenericTypographic;
                         float lh = Font.GetHeight(g);
-                        using (var b = new SolidBrush(ForeColor))
-                            g.DrawString(MidEllipsis(g, Name, Font, maxW), Font, b, textX, (Height - lh) / 2, sf);
+                        if (BatchNewName != null) DrawBatchName(g, textX, Math.Max(0, (Height - lh * 2) / 2), maxW);
+                        else
+                            using (var b = new SolidBrush(ForeColor))
+                                g.DrawString(MidEllipsis(g, Name, Font, maxW), Font, b, textX, (Height - lh) / 2, sf);
                     }
                 }
                 return;
             }
             int rowIconSz = Dpi.S(16);
-            if (ShowIndex) DrawIndex(e.Graphics, Dpi.S(2));
+            float nameX = Padding.Left;   // 默认名称起点；序号位数多时右移避让
+            if (ShowCheckBox || IndexHover)
+            {
+                float chkRight = DrawCheckBox(e.Graphics, Dpi.S(2));
+                nameX = Math.Max(Padding.Left, chkRight + Dpi.S(2));
+            }
+            else if (ShowIndex)
+            {
+                float idxRight = DrawIndex(e.Graphics, Dpi.S(2));
+                nameX = Math.Max(Padding.Left, idxRight + Dpi.S(2));
+            }
             else if (Icon != null)
                 e.Graphics.DrawImage(Icon, new Rectangle(Dpi.S(4), (Height - rowIconSz) / 2, rowIconSz, rowIconSz));
             // 右侧预览触发带：竖分隔线与互换布局分栏线同款 1px 列表边线
@@ -762,20 +1904,25 @@ namespace HoverExplorer
                 float lhS = fS.GetHeight(e.Graphics);
                 float wS = e.Graphics.MeasureString(SizeText, fS, PointF.Empty, StringFormat.GenericTypographic).Width;
                 using (var b = new SolidBrush(Config.ListMu))
-                    e.Graphics.DrawString(SizeText, fS, b, Width - PadEdge - wS, (Height - lhS) / 2, StringFormat.GenericTypographic);
+                    e.Graphics.DrawString(SizeText, fS, b,
+                        (float)Math.Round(Width - PadEdge - wS), (float)Math.Round((Height - lhS) / 2),
+                        StringFormat.GenericTypographic);
             }
             // 名称单行显示、过长时中间省略（Label 文本会换行，故走自绘）
             if (!string.IsNullOrEmpty(Name))
             {
-                float textX = Padding.Left;              // 图标位之后
+                float textX = nameX;                     // 图标/序号位之后（序号位数多时自动右移）
                 float maxW = tbX - 6 - textX;            // 右侧留出大小文本列与触发带
                 if (maxW > 8)
                 {
-                    e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    TextPaint.Begin(e.Graphics);
                     var sf = StringFormat.GenericTypographic;
                     float lh = Font.GetHeight(e.Graphics);
-                    using (var b = new SolidBrush(ForeColor))
-                        e.Graphics.DrawString(MidEllipsis(e.Graphics, Name, Font, maxW), Font, b, textX, (Height - lh) / 2, sf);
+                    if (BatchNewName != null) DrawBatchName(e.Graphics, textX, Math.Max(0, (Height - lh * 2) / 2), maxW);
+                    else
+                        using (var b = new SolidBrush(ForeColor))
+                            e.Graphics.DrawString(MidEllipsis(e.Graphics, Name, Font, maxW), Font, b,
+                                textX, (float)Math.Round((Height - lh) / 2), sf);
                 }
             }
         }
@@ -786,15 +1933,53 @@ namespace HoverExplorer
         public Color BorderColor = Config.Border;
         // 排序箭头：0 无 / 1 升 / 2 降。画在右侧固定预留区，Text 恒定 → 按钮宽度恒定无横向位移
         public int SortArrow;
+        // 关键：Label 默认会在 OnPaint 前用 BackColor 铺满矩形，选中态因此呈现直角；
+        // 背景统一由 OnPaint 里的圆角路径填充，这里必须拦掉默认背景绘制。
+        protected override void OnPaintBackground(PaintEventArgs e) { }
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
+            // Label 默认走 GDI TextRenderer（不读 TextRenderingHint，自绘面板上 ClearType 退化成锯齿）。
+            // 统一改为 GDI+ 路径：先用父背景（或整面板模糊图切片）清掉圆角外区域，再铺圆角底色，
+            // 避免非选中态圆角发暗/发虚。
+            bool bgImg = ListBgPainter.Active && ListBgPainter.DrawPanel(e.Graphics, ClientRectangle, this, Parent != null ? Parent.BackColor : Config.ListBg);
+            if (!bgImg) e.Graphics.Clear(Parent != null ? Parent.BackColor : Config.ListBg);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            // 背景纱/圆角填充：纱必须用父背景色（用自身 BackColor 会在圆角外露出直角色块，
+            // 选中态底色与环境不同时尤其明显）；圆角内铺实色，保证选中态清晰
+            using (var bg = new SolidBrush(BackColor))
+            using (var p = new GraphicsPath())
+            {
+                int w = Width - 1, h = Height - 1;
+                int r = 3;
+                if (r > 0 && w >= r * 2 && h >= r * 2)
+                {
+                    p.AddArc(0, 0, r * 2, r * 2, 180, 90);
+                    p.AddArc(w - r * 2, 0, r * 2, r * 2, 270, 90);
+                    p.AddArc(w - r * 2, h - r * 2, r * 2, r * 2, 0, 90);
+                    p.AddArc(0, h - r * 2, r * 2, r * 2, 90, 90);
+                    p.CloseFigure();
+                }
+                else p.AddRectangle(new Rectangle(0, 0, w, h));
+                e.Graphics.FillPath(bg, p);
+            }
+            TextPaint.Begin(e.Graphics);
+            using (var fg = new SolidBrush(ForeColor))
+            {
+                var box = new RectangleF(Padding.Left, 0,
+                    Math.Max(0, Width - Padding.Left - Padding.Right), Height);
+                if (TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.TopCenter ||
+                    TextAlign == ContentAlignment.BottomCenter)
+                    TextPaint.DrawCentered(e.Graphics, Text, Font, fg, box);
+                else
+                    TextPaint.DrawLeft(e.Graphics, Text, Font, fg, box);
+            }
             // 圆角描边（与设置窗预览按钮一致）
             e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using (var pen = new Pen(BorderColor, 1))
             using (var p = new System.Drawing.Drawing2D.GraphicsPath())
             {
-                int r = 3, w = Width - 1, h = Height - 1;
+                int w = Width - 1, h = Height - 1;
+                int r = 3;
                 if (r > 0 && w >= r * 2 && h >= r * 2)
                 {
                     p.AddArc(0, 0, r * 2, r * 2, 180, 90);
@@ -876,6 +2061,61 @@ namespace HoverExplorer
     }
 
     // 封面上的搜索按钮：自绘抗锯齿圆角底 + 放大镜，不用 Label+Region（会有锯齿）。
+    // 视频预览左右两侧的上/下一个文件按钮（悬停画面时显示，半透明深色圆形 + 白色箭头，
+    // 与播放器通用样式一致，不抢画面；鼠标移到按钮上时略微提亮）
+    internal sealed class PreviewNavButton : Control
+    {
+        internal bool IsRight;
+        internal Action Clicked;
+        internal bool Hovered;
+
+        internal PreviewNavButton(bool right)
+        {
+            IsRight = right;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+        }
+
+        internal void SetHovered(bool on)
+        {
+            if (Hovered == on) return;
+            Hovered = on;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            Graphics g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            int w = Width - 1, h = Height - 1;
+            int rad = Math.Min(w, h) / 2;   // 正圆
+            using (var path = PreviewForm.RoundRectPath(0, 0, w, h, rad))
+            using (var b = new SolidBrush(Color.FromArgb(Hovered ? 150 : 92, 0, 0, 0)))
+                g.FillPath(b, path);
+            float cx = w / 2f, cy = h / 2f, a = Math.Min(w, h) * 0.19f;
+            using (var pen = new Pen(Color.FromArgb(Hovered ? 255 : 215, 255, 255, 255),
+                Math.Max(1.8f, Math.Min(w, h) / 12f)))
+            {
+                pen.StartCap = System.Drawing.Drawing2D.LineCap.Round;
+                pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
+                float tipX = IsRight ? cx + a * 0.45f : cx - a * 0.45f;
+                float tailX = IsRight ? cx - a * 0.45f : cx + a * 0.45f;
+                g.DrawLine(pen, tailX, cy - a, tipX, cy);
+                g.DrawLine(pen, tipX, cy, tailX, cy + a);
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            Action cb = Clicked;
+            if (cb != null) cb();
+        }
+    }
+
     internal sealed class ImageSearchButton : Control
     {
         internal Action<MouseButtons> Clicked;
@@ -1025,7 +2265,9 @@ namespace HoverExplorer
     internal class PreviewForm : Form
     {
         // 不抢前台：预览仅为悬停展示，激活会打断当前窗口的焦点
-        protected override bool ShowWithoutActivation { get { return true; } }
+        // 批量重命名模式（_batchMode=true）需要让输入框能拿到焦点，改为允许激活
+        private bool _batchMode;
+        protected override bool ShowWithoutActivation { get { return !_batchMode; } }
 
         // 诞生即置顶：Windows 在 Show 时会清掉 WS_EX_TOPMOST 样式位，靠 tick 的
         // EnsureWinTopmost 补会有 ~50ms 排在普通窗口后面的"裸奔帧"（快速开关预览时
@@ -1035,7 +2277,8 @@ namespace HoverExplorer
             get
             {
                 var cp = base.CreateParams;
-                cp.ExStyle |= 0x8;   // WS_EX_TOPMOST
+                // 诞生即置顶仅限记住的置顶开启态；关闭态出生即非置顶，按钮首绘即空心
+                if (Config.PanelTopMost) cp.ExStyle |= 0x8;   // WS_EX_TOPMOST
                 return cp;
             }
         }
@@ -1161,12 +2404,14 @@ namespace HoverExplorer
             base.OnHandleCreated(e);
             Win11.Apply(Handle, PvDark, Config.Border);
             Win11.RemoveNcBorder(Handle);
-
+            // 记住置顶状态：上次把预览窗置顶关了 → 新预览窗直接加入看门狗豁免（允许被覆盖）
+            if (!Config.PanelTopMost) PopupForm.SetTopMostOptOut(Handle, true);
         }
         private Image _img;
         private bool _pinned;
         private AudioBarPanel _toolbar;
         private Label _renameBtn, _openBtn;   // 左上角：重命名 / 用默认程序打开
+        private Label _locBtn;                // 左上角：显示文件所在文件夹列表并定位
         private Label _nameLbl;
         private Label _metaLbl;
 
@@ -1175,18 +2420,24 @@ namespace HoverExplorer
         private Point _fileDragPt;
         internal static bool ExtDragActive;
         private Label _pinBtn;
-
+        private Label _fsBtn;   // 全屏切换（⛶ / F11）
+        private Label _topBtn;  // 置顶开关（横线+上箭头，与收藏列表同款）
         private Label _copyBtn;
         private Label _saveBtn;
         private bool _textCardMode;   // textcard 预览：没有真实文件，复制组只留"文本/选中"
-        private Panel _scrollPanel;
         private Control _content;
 
         public string FilePath;
         public Action<string> OnFileSwitched;
         private Label _pinLaunchBtn;
-        private double _zoom = 1.0;
+        // 图片指针缩放：1.0=适配窗口（PictureBox Zoom 模式），>1.0 切 Normal 自绘 + 平移
+        private double _picZoom = 1.0;
+        private float _panX, _panY;
+        // 放大后左键拖动平移：起始鼠标位置 + 起始平移量
+        private Point? _picDragStart;
+        private PointF _picDragPan;
         private WheelFilter _wheelFilter;
+        private PvKeyFilter _keyFilter;
         private List<LinkRange> _inlineLinks;   // RTF 文本预览的链接区间缓存
         private NoteBlockPanel _notePanel;      // 链接备注的块渲染面板（文本块 + 图片块）
         private TextBox _sourceBox;             // 备注"源码"视图（原始 md）
@@ -1218,6 +2469,7 @@ namespace HoverExplorer
         private string _wavePath;
         private Timer _audioUiTimer;
         private Panel _audioBody;
+        private bool _audioCoverTipShown;   // 仅悬停封面图区才显示"拖入图片"提示
         private bool _audioExpanded;
         private static int AudioInfoH { get { return Dpi.S(74); } }
         private Label _audioHeadBar;
@@ -1271,10 +2523,16 @@ namespace HoverExplorer
         // 自定义内容类型：video / audio / svg（决定用哪套尺寸记忆）
         private string _mediaKind = "svg";
         internal string MediaKind { get { return _mediaKind; } }
+        // 视频预览按键：把当前媒体内容控件交给 MediaPreview 分发，不暴露给外部修改
+        internal Control PreviewContent { get { return _content; } }
+        // 视频预览左右侧上/下一个文件按钮（悬停时显示）与切换回调
+        internal Action<int> OnNavFile;
+        private PreviewNavButton _navPrevBtn, _navNextBtn;
+        private Timer _navHoverTimer;
         // 复制按钮悬停弹出的菜单（每次新建，留引用才能在鼠标移开后收起）
         private ContextMenuStrip _copyMenu;
 
-        private int _toolbarH { get { return Dpi.S(34); } }
+        internal int _toolbarH { get { return Dpi.S(34); } }
 
         // ===== 信息 + 操作栏（标题栏下方）：类型/大小/行数/时间与常用复制操作 =====
         private static int InfoBarH { get { return Dpi.S(28); } }
@@ -1294,6 +2552,9 @@ namespace HoverExplorer
         private int _pvHdrLastTick;
         private Point _pvHdrLastPos;
 
+        // 批量重命名专用：关闭时回调 PopupForm 清理；_scrollPanel 改为 internal 供外部承载改条
+        internal Panel _scrollPanel;
+
         // 所在目录改名后，同步预览窗里的文件路径
         internal void RebaseFilePath(string oldPrefix, string newPrefix)
         {
@@ -1301,6 +2562,66 @@ namespace HoverExplorer
             if (string.Equals(FilePath, oldPrefix, StringComparison.OrdinalIgnoreCase)) FilePath = newPrefix;
             else if (FilePath.StartsWith(oldPrefix + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 FilePath = newPrefix + FilePath.Substring(oldPrefix.Length);
+        }
+
+        // 批量重命名专用：可激活、保留右上角固定窗口按钮（默认固定），无关闭/置顶按钮
+        private Action _batchOnClosed;
+        internal void EnterBatchMode(Action onClosed)
+        {
+            _batchMode = true;
+            _batchOnClosed = onClosed;
+            if (_toolbar != null)
+            {
+                // 隐藏批量改名不需要的按钮；右上角 _pinBtn 保留，置顶开关 _topBtn 移除
+                if (_renameBtn != null) _renameBtn.Visible = false;
+                if (_openBtn != null) _openBtn.Visible = false;
+                if (_copyBtn != null) _copyBtn.Visible = false;
+                if (_saveBtn != null) _saveBtn.Visible = false;
+                if (_pinLaunchBtn != null) _pinLaunchBtn.Visible = false;
+                if (_topBtn != null) _topBtn.Visible = false;
+            }
+            _pinned = true;
+            RefreshPinIcon();
+            Padding = new Padding(1);
+            Invalidate();
+            if (_nameLbl != null)
+            {
+                _nameLbl.Text = I18n.T("batch_rename");
+                _nameLbl.Font = Config.ListHeaderFont();
+                // 批量窗口标题区只显示编辑器操作提示，不再弹“拖动=移动窗口”
+                string tip = I18n.T("tip_batch_editor_hint");
+                Tips.Set(_toolbar, tip); Tips.Set(_nameLbl, tip); Tips.Set(_metaLbl, tip);
+            }
+            if (_metaLbl != null) _metaLbl.Text = "";
+            UpdateToolbarBtnPos();
+            ApplyInfoBar();
+        }
+
+        // 公开 ApplyLayout 给外部在 IsHandleCreated=false 时也能强制布局一次
+        // （批量重命名需要先摆好 _scrollPanel 再加改条，此时 PreviewForm 还没 Show）
+        internal void ApplyLayoutNow()
+        {
+            int rulerH = 0;
+            _toolbar.Location = new Point(0, 0);
+            _toolbar.Size = new Size(ClientSize.Width, _toolbarH);
+            int infoH = 0;
+            if (_infoBar != null)
+            {
+                bool on = InfoBarVisible();
+                _infoBar.Visible = on;
+                infoH = on ? InfoBarH : 0;
+                _infoBar.Location = new Point(0, _toolbarH + rulerH);
+                _infoBar.Size = new Size(ClientSize.Width, InfoBarH);
+            }
+            int hintH = (_linkHint != null) ? _linkHintH : 0;
+            if (_linkHint != null)
+            {
+                _linkHint.Location = new Point(0, ClientSize.Height - hintH);
+                _linkHint.Size = new Size(ClientSize.Width, hintH);
+                _linkHint.BringToFront();
+            }
+            _scrollPanel.Location = new Point(0, _toolbarH + rulerH + infoH);
+            _scrollPanel.Size = new Size(ClientSize.Width, Math.Max(0, ClientSize.Height - _toolbarH - rulerH - infoH - hintH));
         }
 
 
@@ -1315,6 +2636,8 @@ namespace HoverExplorer
             _scrollPanel.Padding = new Padding(12);
             var host = new CheckerPanel { BackColor = PvBg, ForeColor = PvFg, Dock = DockStyle.Fill };
             var pb = new PictureBox { Image = img, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.None, Dock = DockStyle.Fill, BackColor = Color.Transparent };
+            pb.Paint += PicZoomPaint;
+            BindPicPan(pb);
             _content = pb;
             host.Controls.Add(pb);
             _scrollPanel.Controls.Add(host);
@@ -1334,6 +2657,8 @@ namespace HoverExplorer
             // 对原图做 Zoom 缩放（GIF 慢的根因）。帧缓冲预缩放到显示尺寸，播放只换像素。
             _gifFrameBuf = new Bitmap(Math.Max(1, Dpi.S(displayW)), Math.Max(1, Dpi.S(displayH)), PixelFormat.Format32bppArgb);
             var pb = new PictureBox { Image = _gifFrameBuf, SizeMode = PictureBoxSizeMode.Zoom, BorderStyle = BorderStyle.None, Dock = DockStyle.Fill, BackColor = PvBg };
+            pb.Paint += PicZoomPaint;
+            BindPicPan(pb);
             _gifBox = pb;
             _content = pb;
             host.Controls.Add(pb);
@@ -2136,6 +3461,72 @@ namespace HoverExplorer
             ApplyContentSize(w, h);
         }
 
+        // 视频预览：两侧上/下一个文件按钮已移除（切换文件交给滚轮/键盘，走 OnNavFile）。
+        // 保留空方法与 OnNavFile 回调供外部导航调用
+        internal void SetupVideoNavButtons()
+        {
+        }
+
+        // 实际视频画面矩形（Uniform 缩放居中，两侧留黑边）。
+        // 坐标基准 = _content 的父容器（_scrollPanel）：可用 RectangleToScreen 直接换屏幕坐标。
+        // 画面区 = 媒体面板去掉底部 Dock 的控制条/进度行（Tag="mbar"），ffmpeg 兜底面板还要去掉它自己的控制条
+        private Rectangle GetVideoDisplayRect()
+        {
+            if (_content == null || _content.IsDisposed) return Rectangle.Empty;
+            var fv = _content.Controls.OfType<FfmpegVideoPanel>().FirstOrDefault();
+            Rectangle box;
+            if (fv != null && fv.Visible)
+            {
+                box = fv.Bounds;
+                foreach (Control c in fv.Controls)
+                    if ((c.Tag as string) == "mbar" && c.Visible && c.Dock == DockStyle.Bottom) box.Height -= c.Height;
+            }
+            else
+            {
+                box = _content.Bounds;
+                foreach (Control c in _content.Controls)
+                    if ((c.Tag as string) == "mbar" && c.Visible && c.Dock == DockStyle.Bottom) box.Height -= c.Height;
+            }
+            int vw = 0, vh = 0;
+            if (fv != null && fv.Visible) { fv.VideoSize(out vw, out vh); }
+            else
+            {
+                var sess = _content.Tag as MediaSession;
+                if (sess != null) { vw = sess.NaturalWidth; vh = sess.NaturalHeight; }
+            }
+            if (vw <= 0 || vh <= 0 || box.Width <= 0 || box.Height <= 0) return box;
+            double sc = Math.Min((double)box.Width / vw, (double)box.Height / vh);
+            int dw = Math.Max(1, (int)Math.Round(vw * sc));
+            int dh = Math.Max(1, (int)Math.Round(vh * sc));
+            return new Rectangle(box.Left + (box.Width - dw) / 2, box.Top + (box.Height - dh) / 2, dw, dh);
+        }
+
+        // 按钮贴着视频画面左右边缘对称摆放：黑边够宽则放画面外侧不挡内容，否则内侧叠加
+        private void LayoutVideoNavButtons()
+        {
+            if (_navPrevBtn == null || _navNextBtn == null || IsDisposed) return;
+            int bw = _navPrevBtn.Width, bh = _navPrevBtn.Height;
+            Rectangle vr = GetVideoDisplayRect();
+            // GetVideoDisplayRect 基于 _scrollPanel 坐标，按钮摆放在窗体坐标——换算对齐
+            if (_scrollPanel != null && !_scrollPanel.IsDisposed)
+                vr = new Rectangle(PointToClient(_scrollPanel.PointToScreen(vr.Location)), vr.Size);
+            int gap = Dpi.S(8);
+            int leftX = vr.Left - bw - gap;
+            int rightX = vr.Right + gap;
+            if (leftX < 0 || rightX + bw > ClientSize.Width)
+            {
+                leftX = vr.Left + gap;
+                rightX = vr.Right - bw - gap;
+            }
+            leftX = Math.Max(0, Math.Min(leftX, ClientSize.Width - bw));
+            rightX = Math.Max(0, Math.Min(rightX, ClientSize.Width - bw));
+            int top = Math.Max(0, Math.Min(ClientSize.Height - bh, vr.Top + (vr.Height - bh) / 2));
+            Point lp = new Point(leftX, top);
+            Point rp = new Point(rightX, top);
+            if (_navPrevBtn.Location != lp) _navPrevBtn.Location = lp;
+            if (_navNextBtn.Location != rp) _navNextBtn.Location = rp;
+        }
+
         // 音频预览：默认折叠成一条操作栏（34px），向下拖拽展开频谱与 meta。
         // 操作栏接管播放键、进度覆盖层、时间与频谱，复制/固定为卡片按钮不显示
         // V5 换肤下的实例配色：底色/次要色跟随封面主色，前景文字仍用方案色保证可读。
@@ -2146,6 +3537,9 @@ namespace HoverExplorer
         private Color APvF2 { get { return _skin != null ? _skin.Fg2 : PvFg; } }
         private Color APvMu { get { return _skin != null ? Color.FromArgb(220, _skin.Fg2) : (_audioSkinned ? _audioSkinMu : PvMu); } }
         private Color APvAc { get { return _skin != null ? _skin.Accent : (_audioSkinned ? _audioSkinAc : Config.ListAc); } }
+        // 无封面时不走封面取色：强调控件统一用方案文字色，弱化的未播放部分用同色半透明
+        private Color AAccent { get { return _skin != null || _audioSkinned ? APvAc : APvFg; } }
+        private Color ADim { get { return _skin != null || _audioSkinned ? _audioSkinFaint : Color.FromArgb(120, APvFg.R, APvFg.G, APvFg.B); } }
 
         // V5 封面取色换肤：只有真实封面（内嵌/同目录）才染底色与强调色；占位图不换肤，
         // 避免把浅色占位主色误当强调色导致文字看不清。文字色始终用方案色保证可读。
@@ -2190,12 +3584,13 @@ namespace HoverExplorer
             // 文字背景必须透明：阴影画在信息区背景层，透明子控件才能取到（否则会切出直角）
             if (_audioNameLbl != null) { _audioNameLbl.BackColor = Color.Transparent; _audioNameLbl.ForeColor = APvFg; }
             if (_audioTimeLbl != null) { _audioTimeLbl.BackColor = Color.Transparent; _audioTimeLbl.ForeColor = APvMu; }
-            if (_audioTimeCur != null) { _audioTimeCur.BackColor = Color.Transparent; _audioTimeCur.ForeColor = APvAc; }
+            if (_audioTimeCur != null) { _audioTimeCur.BackColor = Color.Transparent; _audioTimeCur.ForeColor = AAccent; }
             if (_audioTimeTot != null) { _audioTimeTot.BackColor = Color.Transparent; _audioTimeTot.ForeColor = APvMu; }
             if (_audioMetaLbl != null) { _audioMetaLbl.BackColor = Color.Transparent; _audioMetaLbl.ForeColor = APvMu; }
             if (_audioPlayBtn != null) _audioPlayBtn.ForeColor = APvFg;
             if (_audioCloseBtn != null) _audioCloseBtn.ForeColor = APvF2;
-            if (_audioRoundPlay != null) { _audioRoundPlay.Accent = APvAc; _audioRoundPlay.Fore = _skin != null ? _skin.Bg : PvBg; }
+            if (_audioRoundPlay != null) { _audioRoundPlay.Accent = AAccent; _audioRoundPlay.Fore = _skin != null ? _skin.Bg : PvBg; }
+            RefreshPinIcon();
             if (_folderPanel != null) _folderPanel.BackColor = APvBg;
             if (_folderHead != null) _folderHead.BackColor = APvBg;
             if (_folderHeadLbl != null) { _folderHeadLbl.BackColor = APvBg; _folderHeadLbl.ForeColor = APvF2; }
@@ -2208,27 +3603,27 @@ namespace HoverExplorer
             if (_audioViz != null)
             {
                 _audioViz.BackColor = APvBg;
-                _audioViz.AccentColor = _audioSkinned ? (Color?)APvAc : null;
-                _audioViz.DimColor = _audioSkinned ? (Color?)_audioSkinFaint : null;
+                _audioViz.AccentColor = (Color?)AAccent;
+                _audioViz.DimColor = (Color?)ADim;
             }
             if (_spectrumViz != null)
             {
                 _spectrumViz.BackColor = APvBg;
-                _spectrumViz.AccentColor = _audioSkinned ? (Color?)APvAc : null;
-                _spectrumViz.DimColor = _audioSkinned ? (Color?)_audioSkinFaint : null;
+                _spectrumViz.AccentColor = (Color?)AAccent;
+                _spectrumViz.DimColor = (Color?)ADim;
             }
             if (_audioProgress != null)
             {
                 _audioProgress.BackColor = APvBg;
-                _audioProgress.AccentColor = _audioSkinned ? (Color?)APvAc : null;
-                _audioProgress.DimColor = _audioSkinned ? (Color?)_audioSkinFaint : null;
+                _audioProgress.AccentColor = (Color?)AAccent;
+                _audioProgress.DimColor = (Color?)ADim;
             }
             if (_audioRuler != null)
             {
                 _audioRuler.BackColor = Color.Transparent;   // 透出信息区背景层的封面阴影
-                _audioRuler.AccentColor = _audioSkinned ? (Color?)APvAc : null;
+                _audioRuler.AccentColor = (Color?)AAccent;
                 _audioRuler.MutedColor = _audioSkinned ? (Color?)APvF2 : null;
-                _audioRuler.FaintColor = _audioSkinned ? (Color?)_audioSkinFaint : null;
+                _audioRuler.FaintColor = (Color?)ADim;
                 _audioRuler.Invalidate();
             }
             Invalidate(true);
@@ -2471,7 +3866,7 @@ namespace HoverExplorer
                 Size = Dpi.Sz(30, 30),
                 Location = new Point(Dpi.S(4), Dpi.S(2)),
                 Playing = _audio != null && _audio.IsPlaying,
-                Accent = APvAc,
+                Accent = AAccent,
                 Fore = _skin != null ? _skin.Bg : PvBg,
             };
             _audioPlayBtn = _audioRoundPlay;
@@ -2512,7 +3907,7 @@ namespace HoverExplorer
 
             // 操作栏中段即波形：点击/横向拖动 = seek；竖向拖动 = 移动窗口（拖动过即固定）
             _audioViz = new WaveView { BackColor = APvBg };
-            if (_audioSkinned) { _audioViz.AccentColor = _audioSkinAc; _audioViz.DimColor = _audioSkinFaint; }
+            _audioViz.AccentColor = AAccent; _audioViz.DimColor = ADim;
             _audioViz.Seek += delegate(double r) { _audio.SeekRatio(r); };
             _audioViz.MoveWindow += delegate
             {
@@ -2530,7 +3925,7 @@ namespace HoverExplorer
             _toolbar.Controls.Add(_audioViz);
 
             _spectrumViz = new SpectrumView { BackColor = APvBg, Visible = false };
-            if (_audioSkinned) { _spectrumViz.AccentColor = _audioSkinAc; _spectrumViz.DimColor = _audioSkinFaint; }
+            _spectrumViz.AccentColor = AAccent; _spectrumViz.DimColor = ADim;
             _spectrumViz.Seek += delegate(double r) { _audio.SeekRatio(r); };
             _spectrumViz.MoveWindow += delegate
             {
@@ -2548,7 +3943,7 @@ namespace HoverExplorer
             _toolbar.Controls.Add(_spectrumViz);
 
             _audioProgress = new AudioProgress { BackColor = APvBg, Visible = false };
-            if (_audioSkinned) { _audioProgress.AccentColor = _audioSkinAc; _audioProgress.DimColor = _audioSkinFaint; }
+            _audioProgress.AccentColor = AAccent; _audioProgress.DimColor = ADim;
             _audioProgress.Seek += delegate(double r) { _audio.SeekRatio(r); };
             _toolbar.Controls.Add(_audioProgress);
 
@@ -2575,7 +3970,7 @@ namespace HoverExplorer
             _audioBody = new AudioInfoBody { BackColor = APvBg };
             ((AudioInfoBody)_audioBody).ArtPainter = PaintAudioCover;
             // 拖图片到封面区直接替换封面；替换结果按音频路径持久化，切歌/重启后仍在。
-            Tips.Set(_audioBody, I18n.T("tip_audio_cover_drop"));
+            // 提示只在封面图区内显示，不能把整个信息面板都当成提示热区。
             int searchSize = Dpi.S(24);
             _coverSearchBtn = new ImageSearchButton
             {
@@ -2593,8 +3988,23 @@ namespace HoverExplorer
             Tips.Set(_coverSearchBtn, I18n.T("tip_audio_cover_search"));
             _audioBody.Controls.Add(_coverSearchBtn);
             _coverSearchBtn.BringToFront();
+            _audioBody.MouseMove += (s, e) =>
+            {
+                bool onCover = new Rectangle(AudioArtLeft, AudioArtTop, AudioArtSize, AudioArtSize).Contains(e.Location);
+                if (onCover && !_audioCoverTipShown)
+                {
+                    _audioCoverTipShown = true;
+                    Tips.ShowBar(this, _audioBody, I18n.T("tip_audio_cover_drop"), null);
+                }
+                else if (!onCover && _audioCoverTipShown)
+                {
+                    _audioCoverTipShown = false;
+                    Tips.HideBar(this);
+                }
+            };
             _audioBody.MouseLeave += (s, e) =>
             {
+                if (_audioCoverTipShown) { _audioCoverTipShown = false; Tips.HideBar(this); }
                 // 移到封面上的子控件时偶尔会收到伪 MouseLeave：光标还在封面内就别隐藏按钮，
                 // 否则紧跟着的点击会打在已隐藏的控件上，表现为"要点很多次"。
                 if (_coverSearchBtn == null || _audioBody.IsDisposed) return;
@@ -2634,7 +4044,7 @@ namespace HoverExplorer
                 Visible = false   // V4：格式/大小改用 chip 胶囊
             };
             // V4 时间：当前时间强调色 + 总时长弱化色
-            _audioTimeCur = new Label { Font = new Font(Config.FontName, 9f, FontStyle.Bold), ForeColor = APvAc, BackColor = Color.Transparent, AutoSize = true, Location = new Point(textX, AudioNameY + Dpi.S(24)), Text = "00:00" };
+            _audioTimeCur = new Label { Font = new Font(Config.FontName, 9f, FontStyle.Bold), ForeColor = AAccent, BackColor = Color.Transparent, AutoSize = true, Location = new Point(textX, AudioNameY + Dpi.S(24)), Text = "00:00" };
             _audioTimeTot = new Label { Font = new Font(Config.FontName, 9f), ForeColor = APvMu, BackColor = Color.Transparent, AutoSize = true, Location = new Point(textX + Dpi.S(52), AudioNameY + Dpi.S(24)), Text = "/ 00:00" };
             // V4 chip：格式、大小（胶囊）
             _chipFormat = new AudioChip("") { Font = new Font(Config.FontName, 8f), Ink = APvF2, Size = Dpi.Sz(46, 20), Location = new Point(textX, AudioNameY + Dpi.S(46)) };
@@ -2942,6 +4352,7 @@ namespace HoverExplorer
                 Tips.Set(_loopBtn, LoopTip());
             };
             Tips.Set(_loopBtn, LoopTip());
+            Tips.MarkBottom(_loopBtn);   // 提示上移，别盖住右下角按钮
 
             _folderList = new FolderListBox
             {
@@ -3000,11 +4411,12 @@ namespace HoverExplorer
                 e.Graphics.FillRectangle(b, e.Bounds);
             string name = (cur ? "♪ " : "") + (string)_folderList.Items[e.Index];
             var rc = new Rectangle(e.Bounds.X + Dpi.S(8), e.Bounds.Y, e.Bounds.Width - Dpi.S(16), e.Bounds.Height);
-            e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            TextPaint.Begin(e.Graphics);
             var sf = StringFormat.GenericTypographic;
             float lh = _folderList.Font.GetHeight(e.Graphics);
             using (var b = new SolidBrush(cur ? APvAc : APvFg))
-                e.Graphics.DrawString(RowLabel.MidEllipsis(e.Graphics, name, _folderList.Font, rc.Width), _folderList.Font, b, rc.X, e.Bounds.Y + (e.Bounds.Height - lh) / 2, sf);
+                e.Graphics.DrawString(RowLabel.MidEllipsis(e.Graphics, name, _folderList.Font, rc.Width), _folderList.Font, b,
+                    rc.X, e.Bounds.Y + (float)Math.Round((e.Bounds.Height - lh) / 2), sf);
         }
 
         private int FolderListH()
@@ -3041,7 +4453,7 @@ namespace HoverExplorer
                 _folderTipTimer = new Timer { Interval = 1600 };
                 _folderTipTimer.Tick += delegate { _folderTipTimer.Stop(); Tips.HideBar(this); };
             }
-            Tips.ShowBar(this, text);
+            Tips.ShowBar(this, null, text, "");
             _folderTipTimer.Stop();
             _folderTipTimer.Start();
         }
@@ -3129,7 +4541,8 @@ namespace HoverExplorer
             {
                 // 倍速行不能压到封面：至少放到封面（含底部阴影）之下
                 int rulerY = Math.Max(afterChips + Dpi.S(2), AudioArtTop + AudioArtSize + Dpi.S(6));
-                _audioRuler.SetBounds(Dpi.S(4), rulerY, Math.Max(Dpi.S(60), _audioBody.Width - Dpi.S(8)), _audioRuler.Height);
+                // 倍速行固定宽度、左对齐：窗口拉宽时不跟着拉伸（圆点鱼眼间距变形）
+                _audioRuler.SetBounds(Dpi.S(4), rulerY, Math.Min(Dpi.S(260), Math.Max(Dpi.S(60), _audioBody.Width - Dpi.S(8))), _audioRuler.Height);
                 _audioRuler.BackColor = Color.Transparent;   // 透出封面阴影，不再切出直角色块
                 _audioRuler.BringToFront();
             }
@@ -3337,7 +4750,7 @@ namespace HoverExplorer
             UpdateAudioUi();
         }
 
-        private PreviewForm()
+        internal PreviewForm()
         {
             FormBorderStyle = FormBorderStyle.None;
             TopMost = true;
@@ -3348,13 +4761,23 @@ namespace HoverExplorer
             SetStyle(ControlStyles.ResizeRedraw, true);
 
             KeyPreview = true;
-            // 正在改文件名时 Esc 归编辑框处理（取消改名），不能直接把整个预览窗关掉
-            KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape && _renameBox == null) Close(); };
+            // 正在改文件名时 Esc 归编辑框处理（取消改名），不能直接把整个预览窗关掉；全屏时 Esc 先退全屏
+            KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Escape && _renameBox == null)
+                {
+                    if (_fs) { ToggleFullscreen(); e.Handled = true; }
+                    else Close();
+                }
+            };
             _wheelFilter = new WheelFilter(this);
             Application.AddMessageFilter(_wheelFilter);
+            _keyFilter = new PvKeyFilter(this);
+            Application.AddMessageFilter(_keyFilter);
             FormClosed += (s, e) =>
             {
                 try { Application.RemoveMessageFilter(_wheelFilter); } catch { }
+                try { Application.RemoveMessageFilter(_keyFilter); } catch { }
                 if (_renameClickFilter != null)
                 {
                     try { Application.RemoveMessageFilter(_renameClickFilter); } catch { }
@@ -3381,6 +4804,8 @@ namespace HoverExplorer
                 }
                 // 预览窗关了，悬停弹出的复制菜单不能还挂在屏幕上
                 if (_copyMenu != null) { try { _copyMenu.Close(); } catch { } _copyMenu = null; }
+                // 批量重命名模式：回调 PopupForm 清理字段与预览标记
+                if (_batchOnClosed != null) { var cb = _batchOnClosed; _batchOnClosed = null; try { cb(); } catch { } }
             };
 
             _toolbar = new AudioBarPanel { BackColor = PvBg, ForeColor = PvFg, Height = Dpi.S(34) };
@@ -3418,7 +4843,24 @@ namespace HoverExplorer
             Controls.Add(_grip);
 
 
-            // 左上角：重命名 + 用默认程序打开（取代原类型角标）
+            // 左上角：定位（显示所在文件夹列表）+ 重命名 + 用默认程序打开（取代原类型角标）
+            _locBtn = new Label
+            {
+                Size = Dpi.Sz(20, 18),
+                Location = new Point(Dpi.S(6), Dpi.S(8)),
+                AutoSize = false,
+                BackColor = PvBg,
+                Image = ListIcon(PvFg),
+                Cursor = Cursors.Hand,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Visible = false,   // UpdateToolbarBtnPos 按 FilePath 有无决定显隐
+            };
+            _locBtn.MouseEnter += (s, e) => { _locBtn.BackColor = PvHv; MaybeShowFolderList(); };
+            _locBtn.MouseLeave += (s, e) => _locBtn.BackColor = PvBg;
+            Tips.Set(_locBtn, I18n.T("tip_locate_folder"));
+            _locBtn.Click += (s, e) => MaybeShowFolderList();
+            _toolbar.Controls.Add(_locBtn);
+
             _renameBtn = new Label
             {
                 Size = Dpi.Sz(20, 18),
@@ -3488,6 +4930,58 @@ namespace HoverExplorer
             _pinBtn.Click += (s, e) => TogglePin();
             Tips.Set(_pinBtn, I18n.T("tip_pin_panel"));
             _toolbar.Controls.Add(_pinBtn);
+
+            // 最大化按钮（左键=最大化/还原铺满工作区；中键=全屏，F11 同）：
+            // 全屏铺满整个屏幕并隐藏边框与控制栏，鼠标移到底部浮现控制栏
+            _fsBtn = new Label
+            {
+                Text = "\uE922",   // Segoe MDL2 ChromeMaximize
+                Font = new Font("Segoe MDL2 Assets", 9.5f),
+                ForeColor = PvFg,
+                Size = Dpi.Sz(20, 18),
+                AutoSize = false,
+                BackColor = PvBg,
+                Cursor = Cursors.Hand,
+                TextAlign = ContentAlignment.MiddleCenter,
+            };
+            _fsBtn.MouseEnter += (s, e) => _fsBtn.BackColor = PvHv;
+            _fsBtn.MouseLeave += (s, e) => _fsBtn.BackColor = PvBg;
+            Tips.Set(_fsBtn, I18n.T("maximize"));
+            _fsBtn.MouseDown += (s, e) => { if (e.Button == MouseButtons.Middle) ToggleFullscreen(); };
+
+            // 置顶开关：与收藏列表同款（横线+上箭头；开=实心）。预览窗默认被压进 TopMost band，
+            // 点击后切到 NOTOPMOST（不再浮在最前），再点恢复
+            _topBtn = new Label
+            {
+                Size = Dpi.Sz(20, 18),
+                AutoSize = false,
+                BackColor = PvBg,
+                Cursor = Cursors.Hand,
+            };
+            _topBtn.Paint += (s, e) => PaintTopBtn(e.Graphics, new Rectangle(Point.Empty, _topBtn.Size), Config.PanelTopMost, PvFg);
+            _topBtn.Click += (s, e) =>
+            {
+                bool on = !Config.PanelTopMost;   // 与按钮显示同源：按记住的状态切换，不读实时样式位
+                Config.PanelTopMost = on;         // 记住置顶状态（面板/预览共用）
+                foreach (var p in Program.Panels) if (!p.IsDisposed) p.ApplyTopMostState(on);
+                Program.SaveConfigDebounced();
+            };
+            Tips.Set(_topBtn, I18n.T("tip_topmost"));
+            _toolbar.Controls.Add(_topBtn);
+            _fsBtn.Click += (s, e) => ToggleMaximize();
+            _toolbar.Controls.Add(_fsBtn);
+
+            // 全屏 / Esc（幻灯片模式）快捷键；全屏时 Esc 先退全屏
+            KeyPreview = true;
+            KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.F11) { ToggleFullscreen(); e.Handled = true; }
+                else if (e.KeyCode == Keys.Escape && _slideList != null && _renameBox == null && !_batchMode)
+                {
+                    Close();
+                    e.Handled = true;
+                }
+            };
 
             _pinLaunchBtn = new Label
             {
@@ -3602,6 +5096,10 @@ namespace HoverExplorer
             _nameLbl.MouseDown += drag;
             _metaLbl.MouseDown += drag;
             foreach (var ctl in new Control[] { _toolbar, _nameLbl, _metaLbl })
+                MiddleHoldBinding.Attach(ctl,
+                    () => Config.MidClickPreviewTitleAction, () => Config.MidHoldPreviewTitleAction,
+                    () => FilePath, () => BeginFileRename);
+            foreach (var ctl in new Control[] { _toolbar, _nameLbl, _metaLbl })
             {
                 ctl.MouseMove += (s, e) =>
                 {
@@ -3630,6 +5128,9 @@ namespace HoverExplorer
 
         private void BindResize(Control c)
         {
+            MiddleHoldBinding.Attach(c,
+                () => Config.MidClickPreviewAreaAction, () => Config.MidHoldPreviewAreaAction,
+                () => FilePath, () => BeginFileRename);
             c.MouseDown += (s, e) =>
             {
                 if (e.Button != MouseButtons.Left) return;
@@ -3694,6 +5195,17 @@ namespace HoverExplorer
         {
             base.OnResize(e);
             RelayoutAudioOnResize();
+            LayoutVideoNavButtons();
+            PositionSlideBar();   // 幻灯片控制条贴底居中跟随
+        }
+
+        private bool TryTriggerVideoNav(Point formPt, bool rightClick)
+        {
+            if (rightClick || _navPrevBtn == null || !_navPrevBtn.Visible || OnNavFile == null) return false;
+            if (_navPrevBtn.Bounds.Contains(formPt)) { OnNavFile(-1); return true; }
+            if (_navNextBtn != null && _navNextBtn.Visible && _navNextBtn.Bounds.Contains(formPt))
+            { OnNavFile(1); return true; }
+            return false;
         }
 
         protected override void WndProc(ref Message m)
@@ -3714,6 +5226,8 @@ namespace HoverExplorer
                     Program.DebugLog("[searchbtn] activate hit=" + hit + " cp=" + cp + " btn=" + _coverSearchBtn.Bounds + " vis=" + _coverSearchBtn.Visible);
                     if (hit) TryTriggerCoverSearch(false);
                 }
+                // 视频上/下一个按钮：未激活窗口首次点击同样命中坐标触发
+                TryTriggerVideoNav(PointToClient(Cursor.Position), false);
                 base.WndProc(ref m); m.Result = (IntPtr)1; return;
             }
             // 顶层窗口直接按坐标命中搜索按钮：不依赖子控件的 MouseDown（可能被
@@ -3730,6 +5244,13 @@ namespace HoverExplorer
                     TryTriggerCoverSearch(m.Msg != 0x0201);
                     return;
                 }
+            }
+            // 视频左右切换按钮：按窗口客户区坐标直接命中（不依赖未激活窗口的子控件 MouseDown）
+            if (m.Msg == 0x0201 && _navPrevBtn != null && _navPrevBtn.Visible)
+            {
+                long lp = m.LParam.ToInt64();
+                var formPt = new Point((short)(lp & 0xFFFF), (short)((lp >> 16) & 0xFFFF));
+                if (TryTriggerVideoNav(formPt, false)) return;
             }
             // 跨显示器/改缩放：按新 DPI 重新布局（工具栏/信息栏/滚动区跟随缩放）
             if (m.Msg == (int)Dpi.WM_DPICHANGED && Handle != IntPtr.Zero)
@@ -3816,6 +5337,8 @@ namespace HoverExplorer
 
         private void ApplyImageSize(int w, int h)
         {
+            // 全屏 / 最大化时（含幻灯片自动或手动切图）都不重设窗口尺寸，保持铺满画面
+            if (_fs || _maxed) return;
             int chrome = ChromeHeight;
             if (Config.PreviewImgW > 0 && Config.PreviewImgH > 0)
             {
@@ -3964,9 +5487,82 @@ namespace HoverExplorer
             Program.DebugLog("[pv-size] video-aspect " + vw + "x" + vh + " -> " + ClientSize.Width + "x" + ClientSize.Height);
         }
 
+        // 视频预览滚轮分流：音量条上=调音量；画面上=缩放画面；黑边/留白（留白/工具区）=切换文件
+        internal bool VideoWheel(Point screenPt, int delta)
+        {
+            // ffmpeg 兜底面板优先（切换后它盖在 WPF 宿主上面，画的是真实画面）
+            var fv = _content != null ? _content.Controls.OfType<FfmpegVideoPanel>().FirstOrDefault() : null;
+            if (fv != null && fv.Visible)
+            {
+                // 未放大：只有光标真正落在画面上才缩放，黑边=切换文件；
+                // 放大态：画面可能已盖过原黑边，宿主区域内继续缩放（缩回 1 后恢复）
+                bool hit = fv.VidZoomed ? VideoSurfaceScreen().Contains(screenPt) : VideoHitScreen().Contains(screenPt);
+                if (hit) { fv.VidZoomAt(screenPt, delta); return true; }
+                HandleWheel(delta);
+                return true;
+            }
+            var session = _content != null ? _content.Tag as MediaSession : null;
+            if (session != null)
+            {
+                // 音量条悬停：±5% 调音量并记住（与音量条点击同语义）
+                var vb = session.VolumeBar;
+                if (vb != null && !vb.IsDisposed && vb.Visible
+                    && vb.RectangleToScreen(vb.ClientRectangle).Contains(screenPt))
+                {
+                    double v = Math.Max(0.0, Math.Min(1.0, session.Volume + (delta > 0 ? 0.05 : -0.05)));
+                    session.Volume = v;
+                    vb.Ratio = v;
+                    Config.PreviewVolume = Math.Round(v * 100);
+                    Config.Save();
+                    return true;
+                }
+                if (session.VidZoomed ? VideoSurfaceScreen().Contains(screenPt) : VideoHitScreen().Contains(screenPt))
+                {
+                    session.VidZoomAt(screenPt.X, screenPt.Y, delta);
+                    return true;
+                }
+                HandleWheel(delta);
+                return true;
+            }
+            return false;
+        }
+
+        // 视频画面所在表面（画面宿主区域，含黑边、不含控制条）的屏幕矩形：
+        // 放大后画面可能盖过原黑边，此时用它兜底判定"还在画面上"
+        private Rectangle VideoSurfaceScreen()
+        {
+            if (_content == null || _content.IsDisposed || _content.Parent == null) return Rectangle.Empty;
+            Rectangle box;
+            var fv = _content.Controls.OfType<FfmpegVideoPanel>().FirstOrDefault();
+            if (fv != null && fv.Visible)
+            {
+                box = fv.Bounds;
+                foreach (Control c in fv.Controls)
+                    if ((c.Tag as string) == "mbar" && c.Visible && c.Dock == DockStyle.Bottom) box.Height -= c.Height;
+            }
+            else
+            {
+                box = _content.Bounds;
+                foreach (Control c in _content.Controls)
+                    if ((c.Tag as string) == "mbar" && c.Visible && c.Dock == DockStyle.Bottom) box.Height -= c.Height;
+            }
+            return _content.Parent.RectangleToScreen(box);
+        }
+
+        // zoom=1 时视频画面的屏幕矩形：与导航按钮同一几何源（GetVideoDisplayRect），
+        // 纯 WinForms 坐标直算，绕开 ElementHost dip 换算在黑边处的误判
+        private Rectangle VideoHitScreen()
+        {
+            if (_content == null || _content.IsDisposed || _content.Parent == null) return Rectangle.Empty;
+            Rectangle vr = GetVideoDisplayRect();
+            return vr.Width > 0 ? _content.Parent.RectangleToScreen(vr) : Rectangle.Empty;
+        }
+
 
         private void HandleWheel(int delta)
         {
+            // 视频：走视频导航（按可预览类型切文件，含视频/音频）；图片保持原地换图
+            if (_mediaKind == "video" && OnNavFile != null) { OnNavFile(delta > 0 ? -1 : 1); return; }
             SwitchFile(delta > 0 ? -1 : 1);
         }
 
@@ -3985,6 +5581,135 @@ namespace HoverExplorer
             newH = Math.Max(90, Math.Min(wa.Height, newH));
             ClientSize = new Size(newW, newH);
             RememberSize(newW, newH);
+        }
+
+        // ===== 图片指针缩放（滚轮在画面上=以光标为锚点缩放；画面外=切换文件）=====
+
+        // 适配矩形（zoom=1 时图片在 pb 内的位置，与 SizeMode=Zoom 的居中等比一致）
+        private RectangleF PicFitRect(PictureBox pb)
+        {
+            if (pb == null || pb.IsDisposed || pb.Image == null) return RectangleF.Empty;
+            int w = pb.ClientSize.Width, h = pb.ClientSize.Height;
+            int iw = pb.Image.Width, ih = pb.Image.Height;
+            if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0) return RectangleF.Empty;
+            double s = Math.Min((double)w / iw, (double)h / ih);
+            double fw = iw * s, fh = ih * s;
+            return new RectangleF((float)((w - fw) / 2), (float)((h - fh) / 2), (float)fw, (float)fh);
+        }
+
+        // 当前显示矩形（fit × _picZoom，中心偏移 _pan）
+        private RectangleF PicDispRect(PictureBox pb, RectangleF fit)
+        {
+            double w = fit.Width * _picZoom, h = fit.Height * _picZoom;
+            double cx = fit.Left + fit.Width / 2f + _panX;
+            double cy = fit.Top + fit.Height / 2f + _panY;
+            return new RectangleF((float)(cx - w / 2), (float)(cy - h / 2), (float)w, (float)h);
+        }
+
+        internal bool IsPointOnImage(PictureBox pb, Point screenPt)
+        {
+            if (pb == null || pb.IsDisposed || pb.Image == null) return false;
+            var fit = PicFitRect(pb);
+            if (fit.Width <= 0) return false;
+            return PicDispRect(pb, fit).Contains(pb.PointToClient(screenPt));
+        }
+
+        // 以光标为锚点缩放：光标指向的图像点缩放后仍停在光标下；缩回 1.0 复位
+        internal void ZoomAt(PictureBox pb, int sx, int sy, int delta)
+        {
+            if (pb == null || pb.IsDisposed || pb.Image == null) return;
+            var mp = pb.PointToClient(new Point(sx, sy));
+            var fit = PicFitRect(pb);
+            if (fit.Width <= 0 || fit.Height <= 0) return;
+            var disp = PicDispRect(pb, fit);
+            double ix = (mp.X - disp.Left) / _picZoom, iy = (mp.Y - disp.Top) / _picZoom;
+            double z = Math.Max(1.0, Math.Min(8.0, _picZoom * (delta > 0 ? 1.25 : 0.8)));
+            double w2 = fit.Width * z, h2 = fit.Height * z;
+            double left2 = mp.X - ix * z, top2 = mp.Y - iy * z;
+            _panX = (float)(left2 + w2 / 2 - (fit.Left + fit.Width / 2));
+            _panY = (float)(top2 + h2 / 2 - (fit.Top + fit.Height / 2));
+            _picZoom = z;
+            ClampPicPan(pb, fit);
+            if (_picZoom <= 1.001) { ResetPicZoom(pb); return; }
+            if (pb.SizeMode != PictureBoxSizeMode.Normal) pb.SizeMode = PictureBoxSizeMode.Normal;
+            pb.Invalidate();
+        }
+
+        // 显示矩形（≥ fit）允许平移的边界：图像边缘最多缩到 fit 边缘，不跑出画面
+        private void ClampPicPan(PictureBox pb, RectangleF fit)
+        {
+            var disp = PicDispRect(pb, fit);
+            double loX = fit.Left - (disp.Width - fit.Width), hiX = fit.Left;
+            double loY = fit.Top - (disp.Height - fit.Height), hiY = fit.Top;
+            double nl = Math.Max(loX, Math.Min(hiX, disp.Left));
+            double nt = Math.Max(loY, Math.Min(hiY, disp.Top));
+            _panX += (float)(nl - disp.Left);
+            _panY += (float)(nt - disp.Top);
+        }
+
+        // 切图/复位：回到适配显示
+        private void ResetPicZoom(PictureBox pb)
+        {
+            _picZoom = 1.0; _panX = 0; _panY = 0;
+            if (pb != null && !pb.IsDisposed)
+            {
+                if (pb.SizeMode != PictureBoxSizeMode.Zoom) pb.SizeMode = PictureBoxSizeMode.Zoom;
+                pb.Invalidate();
+            }
+        }
+
+        // Normal 模式下 PictureBox 会把原图画在 (0,0)：先铺底色盖掉，再画缩放结果
+        private void PicZoomPaint(object s, PaintEventArgs e)
+        {
+            var pb = s as PictureBox;
+            if (pb == null || pb.IsDisposed || pb.Image == null || _picZoom <= 1.001) return;
+            var fit = PicFitRect(pb);
+            if (fit.Width <= 0 || fit.Height <= 0) return;
+            var disp = PicDispRect(pb, fit);
+            Color bg = pb.Parent != null ? pb.Parent.BackColor : PvBg;
+            using (var b = new SolidBrush(bg)) e.Graphics.FillRectangle(b, e.ClipRectangle);
+            e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            e.Graphics.DrawImage(pb.Image, disp);
+        }
+
+        // 放大（_picZoom>1）后按住左键拖动平移，浏览画面不同部分；缩放归 1 后自动失效
+        private void BindPicPan(PictureBox pb)
+        {
+            pb.MouseDown += (s, e) =>
+            {
+                if (e.Button != MouseButtons.Left || _picZoom <= 1.001) return;
+                _picDragStart = e.Location;
+                _picDragPan = new PointF(_panX, _panY);
+                pb.Cursor = Cursors.SizeAll;
+            };
+            pb.MouseMove += (s, e) =>
+            {
+                if (pb.IsDisposed) return;
+                if (_picDragStart.HasValue && e.Button == MouseButtons.Left)
+                {
+                    var fit = PicFitRect(pb);
+                    if (fit.Width <= 0) return;
+                    _panX = _picDragPan.X + (e.X - _picDragStart.Value.X);
+                    _panY = _picDragPan.Y + (e.Y - _picDragStart.Value.Y);
+                    ClampPicPan(pb, fit);
+                    pb.Invalidate();
+                    return;
+                }
+                var cur = _picZoom > 1.001 ? Cursors.SizeAll : Cursors.Default;
+                if (pb.Cursor != cur) pb.Cursor = cur;
+            };
+            pb.MouseUp += (s, e) =>
+            {
+                _picDragStart = null;
+                var cur = _picZoom > 1.001 ? Cursors.SizeAll : Cursors.Default;
+                if (!pb.IsDisposed && pb.Cursor != cur) pb.Cursor = cur;
+            };
+            pb.MouseLeave += (s, e) =>
+            {
+                _picDragStart = null;
+                if (!pb.IsDisposed && pb.Cursor != Cursors.Default) pb.Cursor = Cursors.Default;
+            };
         }
 
         // 目录内文件按当前排序（名称/大小/日期 + 升降序）排好；filter 挑选参与的文件
@@ -4189,20 +5914,65 @@ namespace HoverExplorer
                         if (pb == null) { result.Image.Dispose(); return; }
                         pb.Image = result.Image;
                         FilePath = newPath;
-                        _zoom = 1.0;
+                        ResetPicZoom(pb);
                         pb.SizeMode = PictureBoxSizeMode.Zoom;
                         ApplyImageSize(result.DisplayW > 0 ? result.DisplayW : result.Image.Width, result.DisplayH > 0 ? result.DisplayH : result.Image.Height);
                         UpdateMeta(newPath, pos, total);
                         if (oldImg != null) try { oldImg.Dispose(); } catch { }
                         if (OnFileSwitched != null) OnFileSwitched(newPath);
+                        AssertTopBand();   // 全屏切换后保持画面在最顶
                     });
                 }
                 catch { }
             });
         }
 
-        private void UpdateMeta(string path, int pos, int total)
+        // ===== 视频原地切换（滚轮切文件）：不销毁窗口、不闪断，只换 _content =====
+        // 仅处理视频→视频（内容控件自带控制条，可独立搬运）；跨类型（视频→图片等）由
+        // NavigatePreview 回退到"保位置重建"路径。异步生成期间再次滚动：_swapPending 过期即丢弃
+        private string _swapPending;
+
+        internal void SwapVideoTo(string next)
         {
+            if (IsDisposed || string.IsNullOrEmpty(next)) return;
+            if (string.Equals(FilePath, next, StringComparison.OrdinalIgnoreCase)) return;
+            if (_mediaKind != "video") return;
+            var pf = this;
+            _swapPending = next;
+            Task.Run(() =>
+            {
+                try
+                {
+                    var result = PreviewProvider.Generate(next);
+                    if (result == null || result.Kind != PreviewResult.KindEnum.Media || !result.IsVideo) return;
+                    pf.BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (IsDisposed || !string.Equals(_swapPending, next, StringComparison.OrdinalIgnoreCase)) return;
+                        _swapPending = null;
+                        try
+                        {
+                            var fresh = PopupForm.BuildPreviewContent(result, next);
+                            var old = _content;
+                            _scrollPanel.SuspendLayout();
+                            if (old != null && !old.IsDisposed) { _scrollPanel.Controls.Remove(old); try { old.Dispose(); } catch { } }
+                            _content = fresh;
+                            fresh.Dock = DockStyle.Fill;
+                            _scrollPanel.Controls.Add(fresh);
+                            fresh.BringToFront();
+                            BindResize(fresh);
+                            _scrollPanel.ResumeLayout();
+                            FilePath = next;
+                            PopupForm.ApplyHeader(this, next);
+                            if (OnFileSwitched != null) OnFileSwitched(next);
+                        }
+                        catch (Exception ex) { Program.DebugLog("[preview-swap] swap-exception " + ex.Message); }
+                    });
+                }
+                catch (Exception ex) { Program.DebugLog("[preview-swap] gen-exception " + next + " " + ex.Message); }
+            });
+        }
+
+        private void UpdateMeta(string path, int pos, int total)        {
             try
             {
                 var fi = new FileInfo(path);
@@ -4213,6 +5983,590 @@ namespace HoverExplorer
                 if (_nameLbl != null) _nameLbl.Text = name;
                 if (_metaLbl != null) _metaLbl.Text = meta;
                 UpdateToolbarBtnPos();
+            }
+            catch { }
+        }
+
+        // ===== 幻灯片模式：把图片列表放进预览窗轮播（"幻灯片浏览"入口） =====
+        internal List<string> _slideList;
+        internal int _slideIdx = -1;
+        internal bool _slidePlaying;   // 初始非播放态：定时器未起，首次点 ▶ 立即开始
+        private Timer _slideTimer;
+        private Panel _slideBar;
+        private Timer _slideHoverPoll; // 控制条悬停浮现轮询（默认隐藏）
+        private Label _slidePlayBtn, _slidePrevBtn, _slideNextBtn, _slideLbl;
+        private TextBox _slideInput;   // 幻灯片间隔（ms）：可输入，滚轮 ±100ms
+        private bool _slideOpened;     // 幻灯片窗已就位（之后的位置变化=用户拖动）
+        private Timer _slideClosePoll; // 未固定时鼠标离开窗口的自动关闭轮询
+        private int _slideOutside;
+
+        // "幻灯片浏览"入口：用预览窗打开第一张并进入轮播（窗体贴近鼠标显示）
+        internal static void OpenSlideshow(List<string> pics)
+        {
+            if (pics == null || pics.Count == 0) return;
+            Task.Run(() =>
+            {
+                try
+                {
+                    var result = PreviewProvider.Generate(pics[0]);
+                    if (result == null || result.Kind != PreviewResult.KindEnum.Image) return;
+                    Program.UiSyncContext.Post(_ =>
+                    {
+                        try
+                        {
+                            var f = (result.IsGif && result.DisplayW > 0)
+                                ? new PreviewForm(result.Image, result.DisplayW, result.DisplayH)
+                                : new PreviewForm(result.Image);
+                            f.FilePath = pics[0];
+                            PopupForm.ApplyHeader(f, pics[0]);
+                            NativeMethods.POINT pt; NativeMethods.GetCursorPos(out pt);
+                            var wa = Screen.FromPoint(new Point(pt.X, pt.Y)).WorkingArea;
+                            int x = Math.Min(Math.Max(pt.X + 20, wa.Left + 4), wa.Right - f.Width - 4);
+                            int y = Math.Min(Math.Max(pt.Y + 16, wa.Top + 4), wa.Bottom - f.Height - 4);
+                            f.Location = new Point(x, y);
+                            f.Show();
+                            if (Config.PanelTopMost)   // 记住的置顶关闭态：幻灯片窗不进 TopMost band
+                                NativeMethods.SetWindowPos(f.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+                            f.StartSlideshow(pics);
+                        }
+                        catch { }
+                    }, null);
+                }
+                catch { }
+            });
+        }
+
+        internal void StartSlideshow(List<string> pics)
+        {
+            if (pics == null || pics.Count == 0) return;
+            _slideList = pics;
+            _slideIdx = pics.FindIndex(p => string.Equals(p, FilePath, StringComparison.OrdinalIgnoreCase));
+            if (_slideIdx < 0) _slideIdx = 0;
+            _slideTimer = new Timer { Interval = Math.Max(500, Config.SlideIntervalMs) };
+            _slideTimer.Tick += (s, e) => SlideNext(1);
+            _slideTimer.Start();
+            _slidePlaying = true;
+            BuildSlideBar();
+            UpdateSlideBar();
+            // 独立幻灯片预览无人看管：未固定时鼠标离开窗口自动关闭（~450ms 离开确认）。
+            // 拖动窗口 / 点击按钮 / 全屏会自动置为固定（PinSlideIfFloating）
+            _slideOpened = true;
+            if (_slideClosePoll == null)
+            {
+                _slideClosePoll = new Timer { Interval = 150 };
+                _slideClosePoll.Tick += (s, e) =>
+                {
+                    if (IsDisposed) { _slideClosePoll.Stop(); return; }
+                    if (_pinned || _fs) { _slideOutside = 0; return; }
+                    if (Bounds.Contains(Cursor.Position) || _renameBox != null) { _slideOutside = 0; return; }
+                    if (++_slideOutside >= 3) Close();
+                };
+            }
+            _slideClosePoll.Stop();
+            _slideOutside = 0;
+            _slideClosePoll.Start();
+        }
+
+        // 幻灯片交互（拖动窗口/点击控制条/全屏）→ 自动置为固定，鼠标离开不再关闭
+        private void PinSlideIfFloating()
+        {
+            if (_slideList != null && _slideOpened && !_pinned) TogglePin();
+        }
+
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            PinSlideIfFloating();   // 拖动窗口 = 固定显示
+        }
+
+        // 底部悬浮控制条：⏮ ▶/⏸ ⏭ ｜ 间隔输入(ms) ｜ n/N
+        internal void BuildSlideBar()
+        {
+            if (_slideBar != null && !_slideBar.IsDisposed) return;
+            _slideBar = new Panel { BackColor = Color.FromArgb(185, PvBg), Size = Dpi.Sz(202, Dpi.S(22)) };
+            int x = 2;
+            _slidePrevBtn = _fnSlideBtn("⏮", x, delegate { if (_slideList != null) { PinSlideIfFloating(); SlideNext(-1); } else SwitchFile(-1); }, I18n.T("slide_prev")); x += 24;
+            _slidePlayBtn = _fnSlideBtn("▶", x, delegate { if (_slideList == null) BeginSlideshowFromCurrent(); else ToggleSlidePlay(); }, null); x += 24;
+            _slideNextBtn = _fnSlideBtn("⏭", x, delegate { if (_slideList != null) { PinSlideIfFloating(); SlideNext(1); } else SwitchFile(1); }, I18n.T("slide_next")); x += 24;
+            _slideInput = _fnBuildSlideInput(x); x += 68;
+            _slideLbl = new Label
+            {
+                ForeColor = PvFg,
+                BackColor = Color.Transparent,
+                Size = Dpi.Sz(58, Dpi.S(22)),
+                Location = new Point(Dpi.S(x), 0),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Font = new Font(Config.FontName, 8.25f),
+            };
+            _slideBar.Controls.Add(_slideLbl);
+            Controls.Add(_slideBar);
+            _slideBar.BringToFront();
+            _slideBar.Visible = false;   // 默认隐藏：鼠标悬停到底部对应位置再浮现
+            if (_slideHoverPoll == null)
+            {
+                _slideHoverPoll = new Timer { Interval = 120 };
+                _slideHoverPoll.Tick += (s, e) => UpdateSlideBarVis();
+                Disposed += delegate
+                {
+                    if (_slideHoverPoll != null) { try { _slideHoverPoll.Stop(); _slideHoverPoll.Dispose(); } catch { } _slideHoverPoll = null; }
+                };
+            }
+            _slideHoverPoll.Start();
+            PositionSlideBar();
+        }
+
+        // 光标进入控制条矩形（向上扩 16px 的热区）才显示，移出即隐藏
+        private void UpdateSlideBarVis()
+        {
+            if (_slideBar == null || _slideBar.IsDisposed || IsDisposed || !IsHandleCreated) return;
+            var r = _slideBar.Bounds;
+            r.Inflate(Dpi.S(12), 0);
+            r.Y -= Dpi.S(16); r.Height += Dpi.S(16);
+            bool hot = r.Contains(PointToClient(Cursor.Position));
+            if (_slideBar.Visible != hot) _slideBar.Visible = hot;
+        }
+
+        // 复用的预览窗打开新文件：上一轮的轮播列表/播放态已过期（且新图多半不在旧列表里），
+        // 直接清掉，▶ 按需从当前图重建——否则首击会先"暂停"旧轮播
+        internal void EnsureSlideStateForFile(string full)
+        {
+            if (_slideList == null) return;
+            if (_slideList.Any(p => string.Equals(p, full, StringComparison.OrdinalIgnoreCase))) return;
+            if (_slideTimer != null) { try { _slideTimer.Stop(); _slideTimer.Dispose(); } catch { } _slideTimer = null; }
+            _slideList = null;
+            _slideIdx = -1;
+            _slidePlaying = false;
+            _slideOpened = false;
+        }
+
+        // 间隔输入框：手动输入 ms（Enter/失焦提交），悬停滚轮 ±100ms 步进即时生效
+        private TextBox _fnBuildSlideInput(int x)
+        {
+            var tb = new TextBox
+            {
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = PvBg,
+                ForeColor = PvFg,
+                TextAlign = HorizontalAlignment.Center,
+                Size = Dpi.Sz(64, Dpi.S(20)),
+                Location = new Point(Dpi.S(x), (Dpi.S(22) - Dpi.S(20)) / 2),
+                Font = new Font(Config.FontName, 8.5f),
+                Text = Config.SlideIntervalMs.ToString(),
+            };
+            Action commit = delegate
+            {
+                PinSlideIfFloating();   // 手动改间隔 = 固定显示
+                int v;
+                if (!int.TryParse(tb.Text.Trim(), out v)) v = Config.SlideIntervalMs;
+                v = Math.Max(100, Math.Min(60000, v));
+                Config.SlideIntervalMs = v;
+                if (_slideTimer != null) _slideTimer.Interval = v;
+                tb.Text = v.ToString();
+                Program.SaveConfigDebounced();
+            };
+            tb.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) { commit(); e.SuppressKeyPress = true; e.Handled = true; }
+            };
+            tb.LostFocus += (s, e) => commit();
+            tb.MouseWheel += (s, e) =>
+            {
+                PinSlideIfFloating();   // 滚轮调间隔 = 固定显示
+                int v = Math.Max(100, Math.Min(60000, Config.SlideIntervalMs + (e.Delta > 0 ? 100 : -100)));
+                Config.SlideIntervalMs = v;
+                if (_slideTimer != null) _slideTimer.Interval = v;
+                tb.Text = v.ToString();
+                Program.SaveConfigDebounced();
+                ((HandledMouseEventArgs)e).Handled = true;
+            };
+            // 悬停即聚焦：滚轮直接调数值（WM_MOUSEWHEEL 发给焦点控件）
+            tb.MouseEnter += (s, e) => { if (!tb.Focused) tb.Focus(); };
+            Tips.Set(tb, I18n.T("slide_interval"));
+            _slideBar.Controls.Add(tb);
+            return tb;
+        }
+
+        // 控制条小按钮（统一样式与悬停色）
+        private Label _fnSlideBtn(string txt, int x, Action click, string tip)
+        {
+            var b = new Label
+            {
+                Text = txt,
+                Font = new Font("Segoe UI Symbol", 9.5f),
+                ForeColor = PvFg,
+                BackColor = Color.Transparent,
+                Size = Dpi.Sz(24, Dpi.S(22)),
+                Location = new Point(Dpi.S(x), 0),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Cursor = Cursors.Hand,
+            };
+            b.MouseEnter += (s, e) => b.BackColor = PvHv;
+            b.MouseLeave += (s, e) => b.BackColor = Color.Transparent;
+            b.Click += (s, e) => click();
+            if (tip != null) Tips.Set(b, tip);
+            _slideBar.Controls.Add(b);
+            return b;
+        }
+
+        private void PositionSlideBar()
+        {
+            if (_slideBar == null || _slideBar.IsDisposed) return;
+            _slideBar.Location = new Point((ClientSize.Width - _slideBar.Width) / 2,
+                Math.Max(0, ClientSize.Height - _slideBar.Height - Dpi.S(8)));
+        }
+
+        private void ToggleSlidePlay()
+        {
+            _slidePlaying = !_slidePlaying;
+            if (_slidePlaying) { if (_slideTimer != null) _slideTimer.Start(); }
+            else if (_slideTimer != null) _slideTimer.Stop();
+            UpdateSlideBar();
+        }
+
+        // 普通图片预览里点 ▶：从当前图按目录即时构建轮播列表并起定时器（幻灯片浏览）
+        private void BeginSlideshowFromCurrent()
+        {
+            if (string.IsNullOrEmpty(FilePath)) return;
+            string dir = Path.GetDirectoryName(FilePath);
+            if (string.IsNullOrEmpty(dir)) return;
+            var imgs = GetSortedFiles(dir, f => Config.ImgExts.Contains(Path.GetExtension(f)) || Config.IcoExts.Contains(Path.GetExtension(f)));
+            if (imgs.Count == 0) return;
+            _slideList = imgs;
+            _slideIdx = imgs.FindIndex(p => string.Equals(p, FilePath, StringComparison.OrdinalIgnoreCase));
+            if (_slideIdx < 0) _slideIdx = 0;
+            _slideTimer = new Timer { Interval = Math.Max(100, Config.SlideIntervalMs) };
+            _slideTimer.Tick += (s, e) => SlideNext(1);
+            // 首次点 ▶ 立即开始轮播（以前靠 ToggleSlidePlay 翻转，初始 true 会把首击翻成暂停）
+            _slidePlaying = true;
+            _slideTimer.Start();
+            UpdateSlideBar();
+            _slideOpened = true;   // 后续交互（拖动/全屏/切图）沿用自动固定语义
+            if (!_pinned) TogglePin();   // 普通预览点播放 = 固定，防止鼠标离开即关
+        }
+
+        internal void UpdateSlideBar()
+        {
+            if (_slideLbl == null || _slideLbl.IsDisposed) return;
+            if (_slideList == null)
+            {
+                // 普通预览未开轮播：即时枚举同目录图片显示 n/N（▶ 待播放）
+                int total = 0;
+                try
+                {
+                    string dir = Path.GetDirectoryName(FilePath);
+                    if (!string.IsNullOrEmpty(dir))
+                        total = GetSortedFiles(dir, f => Config.ImgExts.Contains(Path.GetExtension(f)) || Config.IcoExts.Contains(Path.GetExtension(f))).Count;
+                }
+                catch { }
+                _slideLbl.Text = total > 0 ? "1/" + total : "";
+                if (_slidePlayBtn != null && !_slidePlayBtn.IsDisposed) _slidePlayBtn.Text = "▶";
+                return;
+            }
+            _slideLbl.Text = (_slideIdx + 1) + "/" + _slideList.Count + (_slidePlaying ? "" : " ⏸");
+            _slidePlayBtn.Text = _slidePlaying ? "⏸" : "▶";
+        }
+
+        // 翻页：与 SwitchFile 相同的异步换图管线，但沿幻灯片列表循环
+        internal void SlideNext(int dir)
+        {
+            if (_slideList == null || _slideList.Count == 0) return;
+            int idx = (_slideIdx + dir + _slideList.Count) % _slideList.Count;
+            string newPath = _slideList[idx];
+            Task.Run(() =>
+            {
+                try
+                {
+                    var result = PreviewProvider.Generate(newPath);
+                    if (result == null || result.Kind != PreviewResult.KindEnum.Image) return;
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (IsDisposed) { if (result.Image != null) result.Image.Dispose(); return; }
+                        var pb = _content as PictureBox;
+                        if (pb == null) { result.Image.Dispose(); return; }
+                        var oldImg = _img;
+                        _img = result.Image;
+                        pb.Image = result.Image;
+                        _slideIdx = idx;
+                        FilePath = newPath;
+                        ResetPicZoom(pb);
+                        pb.SizeMode = PictureBoxSizeMode.Zoom;
+                        ApplyImageSize(result.DisplayW > 0 ? result.DisplayW : result.Image.Width,
+                                       result.DisplayH > 0 ? result.DisplayH : result.Image.Height);
+                        try
+                        {
+                            var fi = new FileInfo(newPath);
+                            string meta = Path.GetExtension(newPath).TrimStart('.').ToUpperInvariant()
+                                + " · " + Config.FmtSize(fi.Length)
+                                + " · " + (_slideIdx + 1) + "/" + _slideList.Count;
+                            if (_nameLbl != null) _nameLbl.Text = Path.GetFileName(newPath);
+                            if (_metaLbl != null) _metaLbl.Text = meta;
+                            UpdateToolbarBtnPos();
+                        }
+                        catch { }
+                        if (oldImg != null) try { oldImg.Dispose(); } catch { }
+                        if (OnFileSwitched != null) OnFileSwitched(newPath);
+                        AssertTopBand();   // 全屏切图后保持画面在最顶
+                        UpdateSlideBar();
+                    });
+                }
+                catch { }
+            });
+        }
+
+        // ===== 全屏：中键点击最大化按钮 / F11 / Esc 切换；记录原 bounds 便于还原 =====
+        private bool _fs;
+        private Rectangle _preFsBounds;
+        private Timer _fsBarTimer;      // 全屏时轮询鼠标位置：到底部浮现控制栏，离开再隐藏
+        private bool _fsBarsShown;
+
+        internal void ToggleFullscreen()
+        {
+            PinSlideIfFloating();   // 全屏 = 固定显示
+            if (!_fs)
+            {
+                _preFsBounds = Bounds;
+                Bounds = Screen.FromControl(this).Bounds;
+                _fs = true;
+                _fsBarsShown = false;
+            }
+            else
+            {
+                Bounds = _preFsBounds;
+                _fs = false;
+                _fsBarsShown = true;
+            }
+            ApplyFullscreenChrome(_fs);
+            AssertTopBand();   // 全屏态压回 TopMost band 顶部，防止其他置顶窗短暂盖上来闪烁
+            RefreshFsBtn();
+        }
+
+        // ===== 最大化/还原（最大化按钮左键）：铺满工作区（保留任务栏），与全屏（铺满整屏、藏边框）区分 =====
+        private bool _maxed;
+        private Rectangle _preMaxBounds;
+
+        internal void ToggleMaximize()
+        {
+            PinSlideIfFloating();   // 最大化 = 固定显示
+            if (!_maxed)
+            {
+                _preMaxBounds = Bounds;
+                Bounds = Screen.FromControl(this).WorkingArea;
+                _maxed = true;
+            }
+            else
+            {
+                Bounds = _preMaxBounds;
+                _maxed = false;
+            }
+            RefreshFsBtn();
+        }
+
+        // 最大化按钮图标：最大化 ↔ 还原
+        private void RefreshFsBtn()
+        {
+            if (_fsBtn == null || _fsBtn.IsDisposed) return;
+            _fsBtn.Text = _maxed ? "\uE923" : "\uE922";   // ChromeMaximize / ChromeRestore
+            _fsBtn.Invalidate();
+        }
+
+        // 全屏化外观：去窗口边框（Padding=0）、隐藏顶部工具栏/信息栏/链接提示条与媒体控制条；
+        // 退出时按固定态恢复。全屏期间由 _fsBarTimer 轮询：鼠标到底部浮现媒体控制条
+        private void ApplyFullscreenChrome(bool on)
+        {
+            Padding = on ? new Padding(0) : new Padding(_pinned ? 1 : 0);
+            // 圆角模式 NC 描边/内缩（FramePad 边框）全屏时跳过；DWM 圆角也临时切直角，避免四角缺口
+            if (IsHandleCreated)
+            {
+                Win11.SuppressNcBorder(Handle, on);
+                if (on) Win11.ForceSquareCorners(Handle); else Win11.ApplyCornerPref(Handle);
+                Win11.RefreshNc(Handle);
+            }
+            if (_toolbar != null) _toolbar.Visible = !on;
+            if (_linkHint != null && on) _linkHint.Visible = false;
+            if (on)
+            {
+                if (_infoBar != null) _infoBar.Visible = false;
+                _scrollPanel.Location = new Point(0, 0);
+                _scrollPanel.Size = new Size(ClientSize.Width, ClientSize.Height);
+            }
+            else
+            {
+                if (_linkHint != null) _linkHint.Visible = true;
+                ApplyLayoutNow();   // 恢复工具栏/信息栏/内容区布局
+                UpdateToolbarBtnPos();   // 右上角最大化/置顶等按钮按退出后的宽度重排并确保可见
+            }
+            HideMediaBars(on);
+            // 全屏底部淡进度条：仅视频全屏显示，退出即藏
+            if (on && MediaKind == "video")
+            {
+                EnsureFsProgBar();
+                _fsProgBar.Visible = !_fsBarsShown;
+                _fsProgBar.Invalidate();
+            }
+            else if (_fsProgBar != null && !_fsProgBar.IsDisposed) _fsProgBar.Visible = false;
+            if (_fsBarTimer == null)
+            {
+                _fsBarTimer = new Timer { Interval = 120 };
+                _fsBarTimer.Tick += (s, e) => FsBarPoll();
+            }
+            if (on) _fsBarTimer.Start();
+            else { _fsBarTimer.Stop(); _fsBarsShown = true; }
+            Invalidate();
+        }
+
+        // 全屏里隐藏/恢复视频控制条（MediaElement 路径 bar/progRow、ffmpeg 兜底路径 bar/倍速尺，Tag="mbar"）。
+        // 显示时改为悬浮层贴底叠放（Dock→绝对定位 + BringToFront），不再挤压 Dock=Fill 的播放画面；
+        // 退出全屏时按记录的原始 Dock 还原
+        private readonly Dictionary<Control, DockStyle> _mbarDock = new Dictionary<Control, DockStyle>();
+
+        private void HideMediaBars(bool hide)
+        {
+            if (_content == null || _content.IsDisposed) return;
+            if (hide)
+            {
+                foreach (var c in EnumMbars(_content)) c.Visible = false;
+                return;
+            }
+            // 显示：按父容器分组（同父级的条按原始 Dock 叠放次序：外层贴底、内层向上）
+            var byParent = new Dictionary<Control, List<Control>>();
+            foreach (var c in EnumMbars(_content))
+            {
+                if (c.Parent == null || c.Parent.IsDisposed) continue;
+                List<Control> l;
+                if (!byParent.TryGetValue(c.Parent, out l)) { l = new List<Control>(); byParent[c.Parent] = l; }
+                l.Add(c);
+            }
+            foreach (var kv in byParent)
+            {
+                var parent = kv.Key;
+                int y = parent.ClientSize.Height;
+                foreach (var c in kv.Value)
+                {
+                    DockStyle od;
+                    bool hasOd = _mbarDock.TryGetValue(c, out od);
+                    if (_fs)
+                    {
+                        if (!hasOd) _mbarDock[c] = c.Dock;
+                        if (c.Dock != DockStyle.None) c.Dock = DockStyle.None;
+                        y -= c.Height;
+                        c.SetBounds(0, y, parent.ClientSize.Width, c.Height);
+                        c.Visible = !(c is MediaPreview.SpeedRuler) || Config.VideoSpeedToggle;
+                        c.BringToFront();
+                    }
+                    else
+                    {
+                        if (hasOd) { c.Dock = od; _mbarDock.Remove(c); }
+                        c.Visible = !(c is MediaPreview.SpeedRuler) || Config.VideoSpeedToggle;
+                    }
+                }
+            }
+        }
+
+        // 枚举内容区里带 mbar 标记的控制条：父级 Controls 尾部（最外层 Dock=最贴底）优先
+        private static IEnumerable<Control> EnumMbars(Control root)
+        {
+            for (int i = root.Controls.Count - 1; i >= 0; i--)
+            {
+                var c = root.Controls[i];
+                if (string.Equals(c.Tag as string, "mbar", StringComparison.Ordinal)) yield return c;
+            }
+            foreach (Control c in root.Controls)
+                foreach (var m in EnumMbars(c)) yield return m;
+        }
+
+        // 全屏控制栏浮现轮询：光标进入窗口底部窄条或压在控制条上 → 显示；离开 → 隐藏
+        private void FsBarPoll()
+        {
+            if (!_fs || IsDisposed) { if (_fsBarTimer != null) _fsBarTimer.Stop(); return; }
+            var pt = Cursor.Position;
+            var r = RectangleToScreen(ClientRectangle);
+            bool show = pt.Y >= r.Bottom - Dpi.S(56) && pt.Y <= r.Bottom && pt.X >= r.Left && pt.X <= r.Right;
+            if (!show && _content != null && !_content.IsDisposed)
+            {
+                foreach (Control c in _content.Controls)
+                {
+                    if (!string.Equals(c.Tag as string, "mbar", StringComparison.Ordinal)) continue;
+                    if (c.RectangleToScreen(c.ClientRectangle).Contains(pt)) { show = true; break; }
+                }
+            }
+            if (show != _fsBarsShown)
+            {
+                _fsBarsShown = show;
+                HideMediaBars(!show);
+            }
+            // 淡进度条：控制栏浮现时让位（被其覆盖区域），平时贴底常显并按播放位置重绘
+            if (_fsProgBar != null && !_fsProgBar.IsDisposed)
+            {
+                _fsProgBar.Visible = _fs && MediaKind == "video" && !show;
+                if (_fsProgBar.Visible) _fsProgBar.Invalidate();
+            }
+        }
+
+        // ===== 全屏底部淡进度条：视频全屏时贴底 3px 常显播放进度 =====
+        // 不接管鼠标（点击/滚轮语义不变）；进度取内容区媒体控制条里的 SeekBar（隐藏时仍被媒体计时器更新），
+        // 悬停浮现的完整控制栏出现时本条自动让位（FsBarPoll 里切 Visible）
+        private Panel _fsProgBar;
+        private MediaPreview.SeekBar _fsProgSrc;
+        private Control _fsProgSrcOwner;
+
+        private void EnsureFsProgBar()
+        {
+            int h = Dpi.S(3);
+            if (_fsProgBar == null || _fsProgBar.IsDisposed)
+            {
+                _fsProgBar = new Panel { BackColor = PvBg };
+                _fsProgBar.Paint += (s, e) =>
+                {
+                    double r = FsProgressRatio();
+                    using (var b = new SolidBrush(Color.FromArgb(50, PvFg)))
+                        e.Graphics.FillRectangle(b, 0, 0, _fsProgBar.Width, _fsProgBar.Height);
+                    if (r > 0)
+                    {
+                        using (var b = new SolidBrush(Color.FromArgb(135, PvFg)))
+                            e.Graphics.FillRectangle(b, 0, 0, (int)Math.Round(_fsProgBar.Width * Math.Min(1.0, r)), _fsProgBar.Height);
+                    }
+                };
+                Controls.Add(_fsProgBar);
+                _fsProgBar.BringToFront();
+            }
+            _fsProgBar.SetBounds(0, ClientSize.Height - h, ClientSize.Width, h);
+        }
+
+        private double FsProgressRatio()
+        {
+            if (_fsProgSrc == null || _fsProgSrc.IsDisposed || !ReferenceEquals(_fsProgSrcOwner, _content))
+            {
+                _fsProgSrcOwner = _content;
+                _fsProgSrc = FindSeekBar(_content);
+            }
+            if (_fsProgSrc == null) return 0.0;
+            try { return Math.Max(0.0, Math.Min(1.0, _fsProgSrc.Ratio)); } catch { return 0.0; }
+        }
+
+        private static MediaPreview.SeekBar FindSeekBar(Control root)
+        {
+            if (root == null) return null;
+            foreach (Control c in root.Controls)
+            {
+                var sb = c as MediaPreview.SeekBar;
+                if (sb != null) return sb;
+                var deep = FindSeekBar(c);
+                if (deep != null) return deep;
+            }
+            return null;
+        }
+
+        // 全屏时把窗口重新压到 TopMost band 最顶（不抢焦点）：
+        // 其他置顶窗（收藏面板/副列表）在 z 序上晚于本窗激活时，会短暂盖住全屏画面造成闪烁
+        private void AssertTopBand()
+        {
+            if (!_fs || IsDisposed || !IsHandleCreated) return;
+            if (PopupForm.IsTopMostOptOut(Handle)) return;   // 用户明确关闭置顶：切图不抢回 TopMost band
+            try
+            {
+                NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
             }
             catch { }
         }
@@ -4239,13 +6593,52 @@ namespace HoverExplorer
                     return true;
                 }
                 bool isPic = _form._content is PictureBox;
-                // 媒体面板/文本预览只在 Ctrl+滚轮（缩放窗口）时拦截，普通滚轮交还给控件
-                if (!isPic && !(ctrl0 && (_form._content is Panel || _form._mediaKind == "text"))) return false;
+                // 媒体面板/文本预览只在 Ctrl+滚轮（缩放窗口）时拦截，普通滚轮交还给控件；
+                // 视频预览例外：普通滚轮按"音量条/画面/画面外"分流（音量、缩放画面、切换文件）
+                if (!isPic && _form._mediaKind != "video"
+                    && !(ctrl0 && (_form._content is Panel || _form._mediaKind == "text"))) return false;
                 if (!_form.Bounds.Contains(x, y)) return false;
+                // 幻灯片间隔输入框悬停：滚轮交给输入框 ±100ms 调值，不取用
+                if (_form._slideInput != null && !_form._slideInput.IsDisposed
+                    && _form._slideInput.RectangleToScreen(_form._slideInput.ClientRectangle).Contains(x, y))
+                    return false;
                 int delta = delta0;
                 bool ctrl = (Control.ModifierKeys & Keys.Control) == Keys.Control;
-                if (ctrl) _form.ZoomBy(delta);
-                else _form.HandleWheel(delta);
+                if (ctrl) { _form.ZoomBy(delta); return true; }
+                // 视频预览：音量条上=调音量；画面上=缩放画面（放大后可拖动平移）；画面外=切换文件
+                if (_form._mediaKind == "video")
+                    return _form.VideoWheel(new Point(x, y), delta);
+                // 图片预览：指针悬在画面上=以光标为锚点缩放；画面外（留白/工具区）=切换文件
+                var pb = _form._content as PictureBox;
+                if (pb != null && _form.IsPointOnImage(pb, new Point(x, y)))
+                {
+                    _form.ZoomAt(pb, x, y, delta);
+                    return true;
+                }
+                _form.HandleWheel(delta);
+                return true;
+            }
+        }
+
+        // 预览窗键盘接管：视频画面（WPF 宿主）拿走焦点时 Form 的 KeyDown 收不到 F11/Esc，
+        // 这里全局补获：前台窗口是本窗、或光标在本窗内即生效。只接管 F11（全屏）与全屏态的 Esc，
+        // 其余按键一律放行，不影响改名框/文本预览等正常输入
+        private class PvKeyFilter : IMessageFilter
+        {
+            private readonly PreviewForm _form;
+            public PvKeyFilter(PreviewForm f) { _form = f; }
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (_form == null || _form.IsDisposed || !_form.IsHandleCreated) return false;
+                if (m.Msg != 0x100) return false;   // WM_KEYDOWN
+                int vk = m.WParam.ToInt32();
+                bool f11 = vk == 0x7A, esc = vk == 0x1B;
+                if (!f11 && !esc) return false;
+                if (esc && !_form._fs) return false;   // 非全屏的 Esc 保持原行为（交给 Form KeyDown）
+                bool mine = NativeMethods.GetForegroundWindow() == _form.Handle
+                    || _form.RectangleToScreen(_form.ClientRectangle).Contains(Cursor.Position);
+                if (!mine) return false;
+                _form.ToggleFullscreen();
                 return true;
             }
         }
@@ -4254,7 +6647,21 @@ namespace HoverExplorer
         private void UpdateToolbarBtnPos()
         {
             int btnY = Dpi.S(8);
+            if (_fsBtn != null) _fsBtn.Visible = (_audio == null);   // 音频预览不需要全屏按钮
             _pinBtn.Location = new Point(_toolbar.Width - _pinBtn.Width - Dpi.S(4), btnY);
+            // 右侧顺序：📌 固定 → ⬆ 置顶 → ⛶ 全屏（置顶在全屏按钮右侧）
+            if (_topBtn != null && !_topBtn.IsDisposed)
+            {
+                _topBtn.Visible = (_audio == null && !_batchMode);   // 音频/批量预览：不提供置顶开关
+                if (_topBtn.Visible)
+                {
+                    _topBtn.Location = new Point(_pinBtn.Left - _topBtn.Width - Dpi.S(2), btnY);
+                    _topBtn.BackColor = PvBg;
+                    _topBtn.Invalidate();
+                }
+            }
+            if (_fsBtn != null)
+                _fsBtn.Location = new Point((_topBtn != null && !_topBtn.IsDisposed && _topBtn.Visible ? _topBtn.Left : _pinBtn.Left) - _fsBtn.Width - Dpi.S(2), btnY);
             if (_audio != null)
             {
                 // 音频操作栏：播放键 | 波形（占满中段，seek/移窗）| 倍速 | 固定此窗口 | 关闭
@@ -4281,29 +6688,48 @@ namespace HoverExplorer
                 UpdateAudioInfoLayout();
                 return;
             }
-            _pinLaunchBtn.Location = new Point(_pinBtn.Left - _pinLaunchBtn.Width - Dpi.S(2), btnY);
-            int copyX = _pinLaunchBtn.Left - _copyBtn.Width - Dpi.S(2);
-            _copyBtn.Location = new Point(copyX, btnY);
-            // 信息栏接管复制操作后右上复制图标隐藏：把省下的空间让给标题/meta，
-            // 保存按钮也顺势左移到 pinLaunch 旁边，避免留一块空白
-            bool copyShown = _copyBtn.Visible;
-            int anchor = copyShown ? copyX : _pinLaunchBtn.Left;
+            // 左上角按钮组：◎ 定位 → ✎ 重命名 → ↗ 打开 → ⧉ 复制 → ⧉ 固定为桌面卡片 → 保存
+            // 与列表面板/行内操作顺序一致；右侧仅留 📌 固定窗口按钮
+            if (_locBtn != null && !_locBtn.IsDisposed)
+            {
+                _locBtn.Visible = !string.IsNullOrEmpty(FilePath) && !_batchMode;   // 无文件（文字卡片/批量窗）不显示
+                if (_locBtn.Visible)
+                {
+                    _locBtn.Location = new Point(Dpi.S(6), btnY);
+                    _renameBtn.Location = new Point(_locBtn.Right + Dpi.S(2), btnY);
+                }
+                else
+                    _renameBtn.Location = new Point(Dpi.S(6), btnY);
+            }
+            else
+                _renameBtn.Location = new Point(Dpi.S(6), btnY);
+            _openBtn.Location = new Point(_renameBtn.Right + Dpi.S(2), btnY);
+            int leftX = _openBtn.Visible ? _openBtn.Right : _renameBtn.Right;
+            if (_copyBtn.Visible)
+            {
+                _copyBtn.Location = new Point(leftX + Dpi.S(2), btnY);
+                leftX = _copyBtn.Right;
+            }
+            if (_pinLaunchBtn.Visible)
+            {
+                _pinLaunchBtn.Location = new Point(leftX + Dpi.S(2), btnY);
+                leftX = _pinLaunchBtn.Right;
+            }
             if (_saveBtn.Visible)
             {
-                _saveBtn.Location = new Point(anchor - _saveBtn.Width - Dpi.S(2), btnY);
-                anchor = _saveBtn.Left;
+                _saveBtn.Location = new Point(leftX + Dpi.S(2), btnY);
+                leftX = _saveBtn.Right;
             }
-            // 备注块模式的"源码/块视图"切换：编辑/打开按钮隐藏时靠最左，否则在其右侧
+            // 备注块模式的"源码/块视图"切换：排在左侧按钮组之后，无按钮时靠最左
             if (_sourceToggle != null)
             {
-                int sx = (_renameBtn != null && _renameBtn.Visible) ? Dpi.S(56) : Dpi.S(6);
+                int sx = leftX > Dpi.S(6) ? leftX + Dpi.S(4) : Dpi.S(6);
                 _sourceToggle.Location = new Point(sx, btnY + Dpi.S(2));
+                if (_sourceToggle.Visible) leftX = _sourceToggle.Right;
             }
 
-            // 标题起点：源码按钮右侧 → 编辑/打开按钮 → 最左留白
-            int nameX = (_sourceToggle != null && _sourceToggle.Visible)
-                ? _sourceToggle.Right + Dpi.S(8)
-                : ((_renameBtn != null && _renameBtn.Visible) ? Dpi.S(52) : Dpi.S(8));
+            int nameX = leftX > Dpi.S(6) ? leftX + Dpi.S(8) : Dpi.S(8);
+            int anchor = (_fsBtn != null && _fsBtn.Visible) ? _fsBtn.Left : _pinBtn.Left;   // 右侧全屏/固定按钮为元信息右界
             using (var g = _metaLbl.CreateGraphics())
             {
                 var sz = g.MeasureString(_metaLbl.Text, _metaLbl.Font);
@@ -4363,9 +6789,18 @@ namespace HoverExplorer
                 if (_chipFormat != null) _chipFormat.Text = fmt;
                 if (_chipSize != null) _chipSize.Text = size;
             }
-            // 标题不再显示 hover tooltip：窗口信息栏/底部已经显示文件名，重复提示多余且干扰。
-            // 清掉构造期可能登记过的拖动提示，避免标题悬停仍弹出任何气泡。
-            Tips.Set(_nameLbl, "");
+            // 预览窗标题本身不显示文件名气泡；拖动提示只留在工具栏/元信息区。
+            // 批量模式整块标题区改成编辑器操作提示，不再弹“拖动=移动窗口”。
+            if (_batchMode)
+            {
+                string tip = I18n.T("tip_batch_editor_hint");
+                Tips.Set(_toolbar, tip); Tips.Set(_nameLbl, tip); Tips.Set(_metaLbl, tip);
+            }
+            else
+            {
+                string dragTip = I18n.T("tip_pv_drag");
+                Tips.Set(_toolbar, dragTip); Tips.Set(_nameLbl, ""); Tips.Set(_metaLbl, dragTip);
+            }
             if (_audioNameLbl != null) Tips.Set(_audioNameLbl, "");
             // 设置 meta 文本后必须重算 _metaLbl 的宽高与位置，
             // 否则沿用构造期(空文本)算出的 6px 宽，内容被 AutoEllipsis 截断不可见
@@ -4379,7 +6814,8 @@ namespace HoverExplorer
 
         private bool InfoBarVisible()
         {
-            return Config.PreviewInfoBar && _audio == null && _infoBar != null;
+            // 批量重命名窗口只保留标题栏 + 编辑区，不显示信息提示栏
+            return !_batchMode && Config.PreviewInfoBar && _audio == null && _infoBar != null;
         }
 
         private void BuildInfoBar()
@@ -4551,7 +6987,7 @@ namespace HoverExplorer
             _infoBar.Visible = on;
             // 信息栏接管复制操作后，标题栏右上角原来的复制图标让位；
             // 音频预览有自己的工具栏，不要动它的按钮可见性
-            if (_copyBtn != null && _audio == null) _copyBtn.Visible = !on && !_textCardMode;
+            if (_copyBtn != null && _audio == null) _copyBtn.Visible = !on && !_textCardMode && !_batchMode;
             // 格式/大小已并入信息栏，标题栏右上角的原格式信息让位（音频有自己的工具栏）
             if (_audio == null) _metaLbl.Visible = !on;
             if (IsHandleCreated) UpdateToolbarBtnPos();
@@ -4636,12 +7072,8 @@ namespace HoverExplorer
 
 
             int[] cw = new int[chain.Count];
-            int total = Math.Max(0, chain.Count - 1) * Gap;
             for (int i = 0; i < chain.Count; i++)
-            {
                 cw[i] = TextRenderer.MeasureText(chain[i].Text, chain[i].Font).Width + Pad;
-                total += cw[i];
-            }
             foreach (Label b in all)
             {
                 b.Visible = chain.Contains(b);
@@ -4649,8 +7081,8 @@ namespace HoverExplorer
             }
 
             int y = Dpi.S(3);
-            // 极窄窗口允许整组左移（左端可能被裁），右侧复制按钮仍完整可见
-            int groupLeft = w - Dpi.S(8) - total;
+            // 与视频预览一致：操作按钮组在左，信息文字在右
+            int groupLeft = Dpi.S(8);
             int x = groupLeft;
             for (int i = 0; i < chain.Count; i++)
             {
@@ -4660,18 +7092,23 @@ namespace HoverExplorer
                 x += cw[i] + Gap;
                 chain[i].Invalidate();   // 合并外框跟随新尺寸/新配色重绘
             }
+            int afterGroup = x;
+            int infoLeft, infoRight;
 
-            _infoLbl.Location = new Point(Dpi.S(8), 0);
-            int infoW = Math.Max(0, groupLeft - Dpi.S(12));
-            _infoLbl.Size = new Size(infoW, InfoBarH - 1);
-            // 定位按钮：独立图标，放在复制按钮组左侧（留 6px 间隔）
             _ibLocate.Visible = !_textCardMode;
+            // 定位按钮跟在按钮组右侧，信息栏从它之后再开始
             if (_ibLocate.Visible)
             {
                 _ibLocate.Size = Dpi.Sz(20, 20);
-                _ibLocate.Location = new Point(groupLeft - Dpi.S(26), Dpi.S(4));
+                _ibLocate.Location = new Point(afterGroup + Dpi.S(4), Dpi.S(4));
                 _ibLocate.BringToFront();
             }
+            infoLeft = afterGroup + (_ibLocate.Visible ? Dpi.S(28) : Dpi.S(4));
+            infoRight = w - Dpi.S(8);
+            _infoLbl.Location = new Point(infoLeft, 0);
+            _infoLbl.TextAlign = ContentAlignment.MiddleRight;
+            int infoW = Math.Max(0, infoRight - infoLeft);
+            _infoLbl.Size = new Size(infoW, InfoBarH - 1);
             // 视频规格角标：宽度够才并入，否则只显示基础信息
             string text = _infoBaseText;
             if (!string.IsNullOrEmpty(_mediaSpec))
@@ -4816,6 +7253,13 @@ namespace HoverExplorer
         {
 
             if (!IsHandleCreated) return;
+            if (_fs)
+            {
+                // 全屏：内容满窗（工具栏/信息栏保持隐藏），不做常规布局，避免四周露底色"边框"
+                _scrollPanel.Location = new Point(0, 0);
+                _scrollPanel.Size = new Size(ClientSize.Width, ClientSize.Height);
+                return;
+            }
             int rulerH = 0;   // 倍速尺已并入音频信息区，不再单独占行（由 UpdateAudioInfoLayout 定位）
             _toolbar.Location = new Point(0, 0);
             _toolbar.Size = new Size(ClientSize.Width, _toolbarH);
@@ -4913,7 +7357,14 @@ namespace HoverExplorer
                 op.pFrom = path + "\0\0";
                 op.pTo = null;
                 op.fFlags = NativeMethods.FOF_ALLOWUNDO | NativeMethods.FOF_NOCONFIRMATION | NativeMethods.FOF_SILENT | NativeMethods.FOF_NOERRORUI;
-                return NativeMethods.SHFileOperationW(ref op) == 0;
+                int ok = NativeMethods.SHFileOperationW(ref op);
+                if (ok == 0)
+                {
+                    if (!PopupForm._deletedUndo.Contains(path, StringComparer.OrdinalIgnoreCase))
+                        PopupForm._deletedUndo.Add(path);
+                    PopupForm.PushDeleteUndo(new[] { path });
+                }
+                return ok == 0;
             }
             catch { return false; }
         }
@@ -4922,6 +7373,8 @@ namespace HoverExplorer
         {
 
             if (_unpinCloseTimer != null) { _unpinCloseTimer.Stop(); _unpinCloseTimer.Dispose(); _unpinCloseTimer = null; }
+            if (_slideTimer != null) { _slideTimer.Stop(); _slideTimer.Dispose(); _slideTimer = null; }
+            if (_slideClosePoll != null) { _slideClosePoll.Stop(); _slideClosePoll.Dispose(); _slideClosePoll = null; }
 
             if (_audioUiTimer != null) { _audioUiTimer.Stop(); _audioUiTimer.Dispose(); _audioUiTimer = null; }
 
@@ -4991,7 +7444,7 @@ namespace HoverExplorer
         internal void RefreshPinIcon()
         {
             if (_pinBtn == null || _pinBtn.IsDisposed) return;
-            SetPinIcon(_pinBtn, _pinned, PvFg);
+            SetPinIcon(_pinBtn, _pinned, _audio != null ? AAccent : PvFg);
         }
 
         // 预览窗内参与全局 hint 的按钮：重命名 / 打开 / 复制 / 固定 / 信息栏复制组等
@@ -5030,6 +7483,86 @@ namespace HoverExplorer
                 }
                 return bmp;
             });
+        }
+
+        // 置顶按钮图标：顶部横条 + 上箭头（开=实心、关=空心），收藏列表/预览窗/文件列表共用
+        internal static void PaintTopBtn(Graphics g, Rectangle r, bool on, Color c)
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            float cx = r.Width / 2f;
+            float half = 4f, stem = 1.75f;
+            float barY = 3.5f, top = barY + 3f, ay = top + 4f, bottom = r.Height - 3f;
+            using (var pen = new Pen(c, 1.2f)
+            {
+                StartCap = System.Drawing.Drawing2D.LineCap.Round,
+                EndCap = System.Drawing.Drawing2D.LineCap.Round,
+                LineJoin = System.Drawing.Drawing2D.LineJoin.Round
+            })
+            {
+                g.DrawLine(pen, cx - half, barY, cx + half, barY);
+                var pts = new PointF[] {
+                    new PointF(cx - stem, bottom), new PointF(cx - stem, ay),
+                    new PointF(cx - half, ay), new PointF(cx, top),
+                    new PointF(cx + half, ay), new PointF(cx + stem, ay),
+                    new PointF(cx + stem, bottom) };
+                if (on)
+                    using (var b = new SolidBrush(c)) { g.FillPolygon(b, pts); g.DrawPolygon(pen, pts); }
+                else
+                    g.DrawPolygon(pen, pts);
+            }
+        }
+
+        // 按期望状态直接设置 TopMost band（不抢焦点）。on 以 Config 记忆值为唯一事实源：
+        // 样式位会被系统在 Show/Activate 时清掉、又被看门狗补回，实时读它做判断会与按钮显示错位
+        internal static void SetWsTopMost(Control c, bool on, Action repaint)
+        {
+            try
+            {
+                PopupForm.SetTopMostOptOut(c.Handle, !on);   // 关闭态加入看门狗豁免（不再被补回 TOPMOST）
+                NativeMethods.SetWindowPos(c.Handle, on ? NativeMethods.HWND_TOPMOST : (IntPtr)(-2), 0, 0, 0, 0,
+                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+            }
+            catch { }
+            if (repaint != null) repaint();
+        }
+
+        // 面板切换共享置顶状态时同步重绘预览窗按钮
+        internal void InvalidateTopBtn()
+        {
+            if (_topBtn != null && !_topBtn.IsDisposed) _topBtn.Invalidate();
+        }
+        // 图钉（固定）：圆头图钉轮廓，实心=已固定。Paint 自绘而非共享缓存位图：
+        // 主题切换时缓存位图整体失效，Label.Image 赋值链路曾出现"图像有效但绘不出"的隐身问题，
+        // Paint 事件每次实时读配色，切换深浅立即正确（置顶按钮同机制，实践中是唯一稳定的）
+        internal static void PaintPinBtn(Graphics g, Rectangle r, bool pinned, Color c)
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            // 16×16 原尺寸居中绘制（与列表其他 16px 图标按钮一致，不再放大）
+            g.TranslateTransform(r.X + (r.Width - 16) / 2f, r.Y + (r.Height - 16) / 2f);
+            using (var p = new Pen(c, 1.4f))
+            using (var b = new SolidBrush(c))
+            {
+                g.DrawEllipse(p, 3, 2, 8, 8);
+                if (pinned) g.FillEllipse(b, 3, 2, 8, 8);
+                g.DrawLine(p, 7, 10, 7, 14);
+                g.DrawLine(p, 6, 14, 8, 14);
+            }
+            g.ResetTransform();
+        }
+
+        // 折叠为卡片（书签式）：方形轮廓 + 左侧实心条
+        internal static void PaintFoldBtn(Graphics g, Rectangle r, bool active, Color c)
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.TranslateTransform(r.X + (r.Width - 16) / 2f, r.Y + (r.Height - 16) / 2f);
+            Color col = active ? Config.ListSel : c;
+            using (var p = new Pen(col, 1.4f))
+            using (var b = new SolidBrush(col))
+            {
+                g.DrawRectangle(p, 3, 3, 10, 10);
+                g.FillRectangle(b, 3, 3, 2, 10);
+            }
+            g.ResetTransform();
         }
 
         // 固定按钮图标：仅按"是否已固定"绘制（实心=已固定，空心=未固定）；不再随窗口激活变色。
@@ -5246,6 +7779,41 @@ namespace HoverExplorer
                 }
                 return bmp;
             });
+        }
+
+        // 文件夹列表按钮图标：几条横线纵向排列（与音频预览 ☰ 同语义）
+        internal static Image ListIcon(Color c)
+        {
+            return PopupForm.UiIcon("hlist_" + c.ToArgb(), () =>
+            {
+                var bmp = new Bitmap(16, 16);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    using (var p = new Pen(c, 1.6f))
+                    {
+                        for (int i = 0; i < 3; i++)
+                        {
+                            float y = 3.5f + i * 4.5f;
+                            g.DrawLine(p, 2f, y, 14f, y);
+                        }
+                    }
+                }
+                return bmp;
+            });
+        }
+
+        // ☰ 定位按钮：列表关闭状态鼠标悬停即显示所在文件夹列表（点击同效）；
+        // 该目录的列表已在显示时不重复触发
+        private void MaybeShowFolderList()
+        {
+            if (IsDisposed || string.IsNullOrEmpty(FilePath)) return;
+            string dir;
+            try { dir = Path.GetDirectoryName(FilePath); } catch { return; }
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            if (Program.FolderListShowing(dir)) return;
+            Program.ShowFolderListAndLocate(FilePath, this);
         }
 
         private void ShowCopyMenuAt(Point at)
@@ -5470,6 +8038,8 @@ namespace HoverExplorer
         private readonly Action<int> _onScheduleCloseAfter;
         private readonly List<RowLabel> _rows = new List<RowLabel>();
         private readonly Dictionary<string, BorderLabel> _sortBtns = new Dictionary<string, BorderLabel>();
+        // 有选中项时要隐藏的"排序按钮组"（新建/各排序方式/图标预览切换）
+        private readonly List<Control> _sortHeaderBtns = new List<Control>();
         private TextBox _searchBox;
         private Panel _searchBorder;
         private Label _statusLbl;
@@ -5484,6 +8054,10 @@ namespace HoverExplorer
         private Label _editBtn;
         private TextBox _nameEdit;
         private FlowLayoutPanel _sortFlow;
+        private Label _iconPreviewBtn;    // 表头"图标预览"切换按钮（每文件夹独立记忆）
+        private Label _tileNamesBtn;      // 图标模式下显示/隐藏瓦片名称按钮（紧挨图标预览按钮右侧）
+        private bool _iconPreview;        // 当前文件夹是否处于图标预览模式
+        private int _tileCols, _tileW, _tileH, _tileGap;
         private SlimScrollPanel _listPanel;
         private SlimScrollBar _listScrollBar;
         private bool _syncingScroll;   // 滑块↔内容层双向同步防回环（避免动画被 sb.Scroll 回调误杀）
@@ -5493,6 +8067,11 @@ namespace HoverExplorer
         private static int ListPadLr { get { return Dpi.S(6); } }
         private static int ListPadBottom { get { return Dpi.S(6); } }
         private string _path;
+        private const string ListDragFormat = "HoverExplorer.ListDrag";
+        // 目录变化监听：Syncthing 等后台同步后自动刷新面板（watcher 回调在线程池，需回 UI 线程 + 防抖）
+        private FileSystemWatcher _dirWatcher;
+        private string _watchedPath;
+        private System.Windows.Forms.Timer _dirRefreshTimer;
 
         // 来源是文件对话框时记录对话框句柄：单击文件夹行 → 让对话框进入该文件夹；
         // 表头出现"填入对话框"按钮 → 把多选文件写进对话框文件名框
@@ -5517,10 +8096,14 @@ namespace HoverExplorer
         private int _hoverRowY;
         private Timer _previewTimer;
         private string _previewPath;
+        private int _previewGen;             // 预览请求代序号：快速换行时过期生成结果不再建窗/关窗
         private PreviewForm _previewForm;
         private Timer _previewCloseTimer;
+        private Timer _previewRetryTimer;    // 深层面板将关未关时，被抑制的文件预览延迟重试
+        private string _previewRetryPath;
         private bool _menuOpen;
         private bool _dragging;
+        internal static bool ListDragActive;   // 列表行拖放中：触发区长按必须取消
         // 互换布局：分栏分隔线拖动中（按下位置在线±4px 热区）；_splitDragOff=按下点与线的偏移
         private bool _splitDrag;
         private int _splitDragOff;
@@ -5533,6 +8116,11 @@ namespace HoverExplorer
         // 当前显示行内操作按钮的行（拖触发带时用它实时重排按钮）
         private RowLabel _rowBtnRow;
         private int? _lastClickIdx;
+        // 长按行首进入的多选模式：所有行常驻复选框，单击行=切换勾选；取消全部勾选即退出
+        private bool _multiSelMode;
+        private Timer _rowHoldTimer;
+        private RowLabel _rowHoldRow;
+        private bool _rowHoldFired;
         private bool _dragged;
         private Point _dragStart;
         private RowLabel _dragRow;
@@ -5542,8 +8130,11 @@ namespace HoverExplorer
         private bool _pinned;
         private Timer _unpinCloseTimer;  // 取消固定后：光标离开面板即自动关闭（与预览窗 TogglePin 同语义）
         private int _lastUnpinTick;      // 最近一次取消固定时刻：短暂抑制"拖动即固定"，避免取消固定后顺手挪一下又被静默固定
+        private Point _hdrDragDown;      // 名称行延迟拖动：按下位置
+        private bool _hdrDragPending;    // 名称行延迟拖动：已按下待移动超阈值（按住不动留给左键长按）
         private Label _pinBtn;
         private Label _refreshBtn;  // 表头 ↻ 手动刷新（仅固定面板显示）
+        private Label _topBtn;      // 表头置顶开关（横线+上箭头，与收藏列表同款）
         private Label _fillDlgBtn;  // 表头"填入对话框"（仅从文件对话框打开的面板显示）
         private Label _pinCardBtn;   // 面板顶部"钉为桌面卡片"按钮
         private Label _rowDelBtn;
@@ -5558,9 +8149,114 @@ namespace HoverExplorer
 
         private TextBox _rowEdit;   // 行内重命名编辑框（激活期间存在）
         private RowLabel _rowEditRow; // 正被行内重命名的行（Esc 取消时恢复显示）
-        private readonly HashSet<string> _filterSelected = new HashSet<string>();
-        private readonly HashSet<string> _filterExcluded = new HashSet<string>();
-        private readonly List<Label> _filterBtns = new List<Label>();
+
+        // 批量改名（F2 多选）：在独立 PreviewForm 里打开，不再内嵌 PopupForm
+        private Panel _batchBar;
+        private PreviewForm _batchPreviewForm;   // 批量重命名专用 PreviewForm 宿主
+        private List<RowLabel> _batchRows;
+        private List<string> _batchPaths; // RefreshPanel 重建行后按路径重新绑定选中行
+        private readonly List<Control> _batchInputs = new List<Control>();
+        private BatchBtn _batchCancel, _batchOk;
+        private Label _batchStatus;
+        private ColumnEditor _batchEditor;
+        private List<string> _batchOrigStems;   // 行原始 stem，供 BatchFlags 判断 changed
+        private List<string> _batchExts;        // 行原始扩展名，编辑器右侧 Ext 列（可单独编辑）
+        private string[] _batchBaseLines;       // 当前工具作用前的基线名称：保留切 Tab 前结果与手工修改
+        private bool _batchSyncingLines;        // 程序调用 SetLines 时抑制把中间结果写回基线
+        private CheckBox _batchShowOrig;
+        private readonly List<Control> _batchTabFindCtl = new List<Control>();
+        private readonly List<Control> _batchTabAffixCtl = new List<Control>();
+        private readonly List<Control> _batchTabPatternCtl = new List<Control>();
+        private BatchBtn _batchTabFindBtn, _batchTabAffixBtn, _batchTabPatternBtn, _batchResetBtn;
+        private int _batchTab;
+        private bool _batchResetting;
+        // 改名条高度：手柄拖拽调整（会话级记忆）；0=未设置用默认
+        private static int _batchH;
+        private Timer _batchSizeSaveTimer;
+        // 固定区（标题/模板/chips/参数/查找替换）总高——编辑器区域从此处铺开到底部行
+        private int _batchFixedY;
+        // 列表顶部选中态操作按钮（有选中项时替代排序按钮组显示）
+        private BorderLabel _batchTopBtn;   // 批量重命名（选中 ≥2 时显示）
+        private BorderLabel _rangeTopBtn;   // 区间选择（已选首尾之间存在未选行时显示）
+        private BorderLabel _delTopBtn;     // 删除选中项
+        private BorderLabel _selAllTopBtn;  // 全选（删除右侧）
+        private BorderLabel _cancelSelTopBtn; // 取消选择
+        private BorderLabel _setBgTopBtn;   // 设为列表背景（单选图片时显示）
+        private BorderLabel _slideTopBtn;   // 幻灯片浏览（选中的文件夹含图片时显示，支持多选）
+
+        // 参数记忆：RefreshPanel 重建控件后沿用上次输入
+        // 模板默认填 {name}：进入批量模式即显示原名，预览与当前文件名一致（不会误改成只剩扩展名）
+        private string _bTpl = "{name}", _bFind = "", _bRepl = "";
+        private string _bPrefix = "", _bSuffix = "";
+        private int _bCutL, _bCutR;
+        private int _bStart = 1, _bDigits = 3, _bStep = 1;
+        private bool _bRe, _bCs;
+        private static bool _suppressPanelRefresh;
+        private static readonly Stack<List<KeyValuePair<string, string>>> _renameUndo =
+            new Stack<List<KeyValuePair<string, string>>>();
+        // 列表删除撤销栈：记录原路径，Ctrl+Z 时从回收站还原最近一批
+        internal static readonly List<string> _deletedUndo = new List<string>();
+        // 统一撤销栈：删除和批量重命名按“最后一次操作”先后出栈
+        private static readonly Stack<Action> _undoStack = new Stack<Action>();
+        private readonly HashSet<string> _filterSelected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _filterExcluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<BorderLabel> _filterBtns = new List<BorderLabel>();
+
+        // 按文件夹路径记忆格式筛选（桌面卡片每次展开都会新建 PopupForm 实例，状态必须放在实例外）
+        private sealed class FilterSnapshot
+        {
+            public readonly HashSet<string> Selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> Excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+        private static readonly Dictionary<string, FilterSnapshot> _filterMemory =
+            new Dictionary<string, FilterSnapshot>(StringComparer.OrdinalIgnoreCase);
+        private static bool _filterMemLoaded;
+
+        private static string FilterKey(string path)
+        {
+            try { return Path.GetFullPath(path ?? "").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+            catch { return path ?? ""; }
+        }
+
+        private static void EnsureFilterMemory()
+        {
+            if (_filterMemLoaded) return;
+            _filterMemLoaded = true;
+            // 只记在本次运行内：跨重启恢复旧筛选会让"重新展开"只剩少数文件，很意外。
+            // 清掉旧版本写进 config 的残留值，下次保存配置时自动抹去。
+            Config.FolderFilterState = "";
+            Program.SaveConfigDebounced();   // 抹掉 config.json 里的旧筛选残留
+        }
+
+        private static void PersistFilterMemory()
+        {
+            // 仅更新静态字典，不写 config.json
+        }
+
+        private void SaveCurrentFilter()
+        {
+            if (string.IsNullOrEmpty(_path)) return;
+            EnsureFilterMemory();
+            string key = FilterKey(_path);
+            FilterSnapshot s;
+            if (!_filterMemory.TryGetValue(key, out s)) { s = new FilterSnapshot(); _filterMemory[key] = s; }
+            s.Selected.Clear();
+            foreach (string k in _filterSelected) s.Selected.Add(k);
+            s.Excluded.Clear();
+            foreach (string k in _filterExcluded) s.Excluded.Add(k);
+            PersistFilterMemory();
+        }
+
+        private void LoadFilterForPath()
+        {
+            EnsureFilterMemory();
+            _filterSelected.Clear();
+            _filterExcluded.Clear();
+            FilterSnapshot s;
+            if (!_filterMemory.TryGetValue(FilterKey(_path), out s)) return;
+            foreach (string k in s.Selected) _filterSelected.Add(k);
+            foreach (string k in s.Excluded) _filterExcluded.Add(k);
+        }
         private int _statusCountW; // 状态栏左侧计数文字宽度（格式标签从其后排布）
 
         public bool Pinned { get { return _pinned; } }
@@ -5601,29 +8297,49 @@ namespace HoverExplorer
             {
                 if (e.KeyCode == Keys.Escape)
                 {
+                    // 批量改名条展开中 → 先收起；其余按原优先级处理
+                    if (_batchBar != null) { e.SuppressKeyPress = true; CloseBatchRename(); }
                     // 正在行内重命名 → 取消重命名；就地改名 → 取消改名；搜索展开中 → 先收起搜索；否则关闭面板
-                    if (_rowEdit != null) { e.SuppressKeyPress = true; CancelRowRename(); }
+                    else if (_rowEdit != null) { e.SuppressKeyPress = true; CancelRowRename(); }
                     else if (_nameEdit != null && _nameEdit.Visible) EndTitleRename(false);
                     else if (_searchBorder != null && _searchBorder.Visible) ToggleSearch();
                     else Close();
                 }
             };
-            DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = (e.KeyState & 4) != 0 ? DragDropEffects.Move : DragDropEffects.Copy; };
-            DragOver += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = (e.KeyState & 4) != 0 ? DragDropEffects.Move : DragDropEffects.Copy; };
+            DragEnter += (s, e) =>
+            {
+                if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                bool internalDrag = e.Data.GetDataPresent(ListDragFormat);
+                e.Effect = internalDrag
+                    ? ((e.KeyState & 8) != 0 ? DragDropEffects.Copy : DragDropEffects.Move)
+                    : ((e.KeyState & 4) != 0 ? DragDropEffects.Move : DragDropEffects.Copy);
+            };
+            DragOver += (s, e) =>
+            {
+                if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                bool internalDrag = e.Data.GetDataPresent(ListDragFormat);
+                e.Effect = internalDrag
+                    ? ((e.KeyState & 8) != 0 ? DragDropEffects.Copy : DragDropEffects.Move)
+                    : ((e.KeyState & 4) != 0 ? DragDropEffects.Move : DragDropEffects.Copy);
+            };
             DragDrop += (s, e) =>
             {
                 var files = (string[])e.Data.GetData(DataFormats.FileDrop);
                 if (files == null || string.IsNullOrEmpty(_path)) return;
                 bool move = e.Effect == DragDropEffects.Move;
-                Program.DebugLog("[drop-form] effect=" + e.Effect + " keyState=" + e.KeyState + " move=" + move + " dstDir=" + _path + " files=" + string.Join(";", files));
+                string srcDir = e.Data.GetDataPresent(ListDragFormat) ? e.Data.GetData(ListDragFormat) as string : null;
+                bool sameDir = !string.IsNullOrEmpty(srcDir) && string.Equals(srcDir, _path, StringComparison.OrdinalIgnoreCase);
+                Program.DebugLog("[drop-form] effect=" + e.Effect + " keyState=" + e.KeyState + " move=" + move + " sameDir=" + sameDir + " dstDir=" + _path + " files=" + string.Join(";", files));
+                var batch = new List<string>();
                 foreach (var f in files)
                 {
                     if (!string.IsNullOrEmpty(f) && (File.Exists(f) || Directory.Exists(f)))
                     {
-                        if (move) DoMove(f, _path);
-                        else DoCopy(f, _path);
+                        if (move && sameDir) continue;   // 同目录内移动=无操作，绝不生成副本
+                        batch.Add(f);
                     }
                 }
+                ShellCopyOrMove(batch.ToArray(), _path, move);
             };
         }
 
@@ -5654,6 +8370,15 @@ namespace HoverExplorer
             base.OnHandleCreated(e);
             Win11.Apply(Handle, Config.IsDark, Config.Border);
             Win11.RemoveNcBorder(Handle);
+            // 记住置顶状态：上次把面板置顶关了 → 新面板直接加入看门狗豁免（允许被覆盖）
+            if (!Config.PanelTopMost) PopupForm.SetTopMostOptOut(Handle, true);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            if (ListBgPainter.Active)
+                ListBgPainter.DrawPanel(e.Graphics, ClientRectangle, this, Config.ListBg);
+            else base.OnPaintBackground(e);
         }
 
         protected override void OnResize(EventArgs e)
@@ -5799,8 +8524,87 @@ namespace HoverExplorer
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             CancelDragSub();
+            CancelRowHold();
             if (_unpinCloseTimer != null) { _unpinCloseTimer.Stop(); _unpinCloseTimer.Dispose(); _unpinCloseTimer = null; }
+            StopDirWatch();
+            if (_dirRefreshTimer != null) { _dirRefreshTimer.Stop(); _dirRefreshTimer.Dispose(); _dirRefreshTimer = null; }
             base.OnFormClosed(e);
+        }
+
+        // 给当前面板目录挂监听；ShowPanel 切目录时重建。事件在线程池触发，先回 UI 线程再防抖合帧。
+        private void StartDirWatch(string path)
+        {
+            try
+            {
+                if (string.Equals(_watchedPath, path, StringComparison.OrdinalIgnoreCase)) return;
+                StopDirWatch();
+                if (string.IsNullOrEmpty(path) || !Directory.Exists(path)) return;
+                var w = new FileSystemWatcher(path)
+                {
+                    Filter = "*.*",
+                    IncludeSubdirectories = false,
+                    // 只关心条目增删改与大小/时间变化；读取目录本身不会触发，不会自激
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size
+                };
+                w.Created += OnDirItemChanged;
+                w.Deleted += OnDirItemChanged;
+                w.Renamed += OnDirItemChanged;   // RenamedEventArgs 继承 FileSystemEventArgs，共用处理器
+                w.Changed += OnDirItemChanged;
+                w.Error += OnDirWatchError;
+                w.EnableRaisingEvents = true;
+                _dirWatcher = w;
+                _watchedPath = path;
+            }
+            catch { }
+        }
+
+        private void StopDirWatch()
+        {
+            var w = _dirWatcher;
+            _dirWatcher = null;
+            _watchedPath = null;
+            if (w != null)
+            {
+                try { w.EnableRaisingEvents = false; } catch { }
+                try { w.Dispose(); } catch { }
+            }
+        }
+
+        private void OnDirItemChanged(object sender, FileSystemEventArgs e)
+        {
+            try
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                if (InvokeRequired) { BeginInvoke((MethodInvoker)delegate { OnDirItemChanged(null, null); }); return; }
+                if (_dirRefreshTimer == null)
+                {
+                    _dirRefreshTimer = new System.Windows.Forms.Timer { Interval = 400 };
+                    _dirRefreshTimer.Tick += (s2, e2) =>
+                    {
+                        _dirRefreshTimer.Stop();
+                        if (IsDisposed || !IsHandleCreated || _path == null) return;
+                        // 行内重命名/新建文件夹命名期间不重建列表：重建会销毁编辑框、退出命名状态。
+                        // 目录变化先挂着，等命名结束（提交/取消）后的下一次 Tick 再刷新。
+                        if (_rowEdit != null) { _dirRefreshTimer.Start(); return; }
+                        try { RefreshPanel(); } catch { }
+                    };
+                }
+                _dirRefreshTimer.Stop();
+                _dirRefreshTimer.Start();
+            }
+            catch { }
+        }
+
+        private void OnDirWatchError(object sender, ErrorEventArgs e)
+        {
+            // 缓冲区溢出等：回 UI 线程重建 watcher 恢复监听（RefreshPanel→ShowPanel 会用同一路径重挂）
+            try
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                Action reset = delegate { StopDirWatch(); if (!string.IsNullOrEmpty(_path)) StartDirWatch(_path); };
+                if (InvokeRequired) BeginInvoke(reset); else reset();
+            }
+            catch { }
         }
 
         // 入口列表用的固定目录图标（缓存 key "<dir>"）
@@ -5820,7 +8624,7 @@ namespace HoverExplorer
         // TTL 短缓存让反复悬停同一目录直接命中；目录内容变化最多 5s 后刷新。
         private static readonly Dictionary<string, KeyValuePair<DateTime, int>> _dirCountCache =
             new Dictionary<string, KeyValuePair<DateTime, int>>();
-        private static int GetCachedDirCount(string full)
+        internal static int GetCachedDirCount(string full)
         {
             DateTime now = DateTime.UtcNow;
             KeyValuePair<DateTime, int> hit;
@@ -5833,6 +8637,59 @@ namespace HoverExplorer
             try { cnt = Directory.GetFileSystemEntries(full).Length; } catch { }
             lock (_dirCountCache) { _dirCountCache[full] = new KeyValuePair<DateTime, int>(now, cnt); }
             return cnt;
+        }
+
+        // 系统大图标列表（带透明通道）：SHIL_JUMBO=4(256px) / SHIL_EXTRALARGE=2(48px)
+        [DllImport("shell32.dll")]
+        private static extern int SHGetImageList(int iImageList, ref Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out object ppv);
+        private static readonly Guid IID_IImageList = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
+
+        [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown),
+         Guid("46EB5926-582E-4017-9FDF-E8998DAA0950")]
+        private interface IImageList
+        {
+            [PreserveSig] int AddItem(IntPtr pidl, out int piIndex);
+            [PreserveSig] int ReplaceItem(IntPtr pidl, int iIndex, out int piIndexNew);
+            [PreserveSig] int RemoveItem(int iIndex);
+            [PreserveSig] int GetItemCount(out int pcItems);
+            [PreserveSig] int GetItemFlags(int iIndex, out uint pdwFlags);
+            [PreserveSig] int GetOverlayImage(int iOverlayIndex, out int piIndex);
+            [PreserveSig] int GetIcon(int iIndex, uint dwFlags, out IntPtr phIcon);
+        }
+
+        // 取带透明通道的高分辨率文件夹图标（避免 ShellThumb 的 HBITMAP 丢 alpha 出现黑底）
+        internal static Image GetLargeDirIcon(string full)
+        {
+            var shfi = new NativeMethods.SHFILEINFOW();
+            // SHGFI_ICON | SHGFI_SYSICONINDEX：同时拿到系统图标列表索引
+            if (NativeMethods.SHGetFileInfo(full, 0, ref shfi,
+                (uint)Marshal.SizeOf(typeof(NativeMethods.SHFILEINFOW)), 0x100 | 0x2000) == IntPtr.Zero)
+                return null;
+            Image best = null;
+            try
+            {
+                var iid = IID_IImageList;
+                foreach (int shil in new int[] { 4, 2 })   // JUMBO → EXTRALARGE
+                {
+                    object listObj;
+                    if (SHGetImageList(shil, ref iid, out listObj) != 0 || listObj == null) continue;
+                    IntPtr hIcon;
+                    // ILD_TRANSPARENT=0x2
+                    if (((IImageList)listObj).GetIcon(shfi.iIcon, 0x2, out hIcon) != 0 || hIcon == IntPtr.Zero) continue;
+                    try { using (var ic = Icon.FromHandle(hIcon)) best = ic.ToBitmap(); }
+                    finally { NativeMethods.DestroyIcon(hIcon); }
+                    if (best != null) break;
+                }
+            }
+            catch { }
+            if (best == null && shfi.hIcon != IntPtr.Zero)
+            {
+                try { using (var ic = Icon.FromHandle(shfi.hIcon)) best = ic.ToBitmap(); }
+                catch { }
+            }
+            if (shfi.hIcon != IntPtr.Zero) NativeMethods.DestroyIcon(shfi.hIcon);
+            return best;
         }
 
         private static Image GetIcon(string full, bool isDir)
@@ -5882,7 +8739,7 @@ namespace HoverExplorer
             return false;
         }
 
-        private static string FormatSize(long bytes)
+        internal static string FormatSize(long bytes)
         {
             if (bytes < 1024) return bytes + " B";
             if (bytes < 1024 * 1024) return (bytes / 1024.0).ToString("F1") + " KB";
@@ -5890,13 +8747,27 @@ namespace HoverExplorer
             return (bytes / 1024.0 / 1024.0 / 1024.0).ToString("F2") + " GB";
         }
 
-        // 名称行布局：✎ 重命名按钮固定在最左，标题从其右侧起；计数紧跟标题文字；
-        // 右侧留出 ⧉/📌 固定按钮区，名称过长时在省略号处截断
+        // 名称行布局：✎ 重命名 / ⧉ 复制 / ⧉ 固定为桌面卡片 依次固定在左侧，标题从按钮组右侧起；
+        // 计数紧跟标题文字；右侧只保留 📌 固定面板按钮区，名称过长时在省略号处截断
         private void LayoutTitleCount()
         {
             if (_titleLbl == null || _countLbl == null || _nameRow == null || _editBtn == null) return;
-            int titleLeft = _editBtn.Right + Dpi.S(2);
-            int rightEdge = _nameRow.Width - Dpi.S(46);   // 42px 固定按钮区 + 4px 间隙
+            int titleLeft = (_pinCardBtn != null && !_pinCardBtn.IsDisposed)
+                ? Math.Max(_editBtn.Right, _pinCardBtn.Right) + Dpi.S(2)
+                : _editBtn.Right + Dpi.S(2);
+            // 右侧按钮组（📌 固定 / ⤒ 置顶 / ↻ 刷新）的实际占位决定资源文字右界。
+            // 按钮与 _nameRow 同为窗体子控件，坐标可直接换算；固定前 Visible 恒为 false，
+            // 因此 📌/⤒ 按存在判断、↻ 按 _pinned 判断，不读 Visible
+            int rightEdge = _nameRow.Width - Dpi.S(30);   // 兜底：仅 📌 固定按钮区 + 间隙
+            foreach (var b in new Control[] { _pinBtn, _topBtn, _refreshBtn })
+            {
+                if (b == null || b.IsDisposed) continue;
+                if (b == _refreshBtn && !_pinned && !b.Visible) continue;   // ↻ 仅固定面板出现
+                // 仅考虑与名称行垂直重叠的按钮（不在同一带的按钮不挤占名称行）
+                if (b.Top + b.Height <= _nameRow.Top || b.Top >= _nameRow.Bottom) continue;
+                int rel = b.Left - _nameRow.Left - Dpi.S(2);   // 按钮左缘再留 2px 间隙
+                if (rel < rightEdge) rightEdge = Math.Max(Dpi.S(30), rel);
+            }
             int cw = 0, rw = 0;
             // 不能依赖 Visible：控件树/面板尚未显示时 Visible 恒为 false，会导致首次打开
             // 计数/资源占用不定位（先偏左，过一会采样 tick 才跳回右侧）
@@ -6030,6 +8901,23 @@ namespace HoverExplorer
             base.OnShown(e);
             // 首次显示时窗口才拿到最终宽度：立刻把资源占用摆到右侧，不等 1s 采样 tick
             RefreshResourceLabel();
+            // 每次打开列表换图：首个列表显示时按配置推进文件夹中的下一张背景
+            ListBgPainter.OnListOpen(this);
+        }
+
+        // 刷新按钮贴右上角：置顶紧贴图钉左侧，↻ 再往左（置顶与刷新位置对调）
+        private void _fnLayoutRefreshBtn()
+        {
+            if (_refreshBtn == null || _refreshBtn.IsDisposed || _pinBtn == null || _pinBtn.IsDisposed) return;
+            if (_topBtn != null && !_topBtn.IsDisposed)
+            {
+                _topBtn.Location = new Point(_pinBtn.Left - _topBtn.Width - Dpi.S(2), _pinBtn.Top);
+                _topBtn.BackColor = Config.ListBg;
+                _topBtn.BringToFront();
+            }
+            int rightX = (_topBtn != null && !_topBtn.IsDisposed) ? _topBtn.Left : _pinBtn.Left;
+            _refreshBtn.Location = new Point(rightX - _refreshBtn.Width - Dpi.S(2), _pinBtn.Top);
+            _refreshBtn.BringToFront();
         }
 
         private void SyncWidth(int w)
@@ -6044,6 +8932,12 @@ namespace HoverExplorer
                 }
                 if (_searchBox != null) _searchBox.Width = w - Dpi.S(14);
             }
+            // 表头三件套所有层级都同步（子面板排序栏/固定按钮同样跟随宽度）
+            if (_sortFlow != null) _sortFlow.Width = w - Dpi.S(12);
+            // 固定按钮 y 跟随所在带：一级面板跟随名称行垂直居中，子面板在排序栏带内（y=7）
+            int pinY = _level == 0 ? (_nameRow != null ? _nameRow.Top + (_nameRow.Height - Dpi.S(18)) / 2 : Dpi.S(2)) : Dpi.S(7);
+            if (_pinBtn != null) _pinBtn.Location = new Point(w - Dpi.S(26), pinY);
+            _fnLayoutRefreshBtn();   // 右侧按钮先就位，下方 LayoutTitleCount 才能按按钮实际位置给资源文字让位
             // 名称行所有层级都要跟随宽度：二级面板此前只在 level==0 更新，
             // 导致资源占用/计数停在旧位置
             if (_nameRow != null)
@@ -6052,21 +8946,71 @@ namespace HoverExplorer
                 LayoutTitleCount();   // 计数紧跟名称文字、标题宽度避开计数（✎ 在左侧，宽度由 LayoutTitleCount 统一算）
                 if (_nameEdit != null) _nameEdit.Width = Math.Max(Dpi.S(60), w - Dpi.S(12) - Dpi.S(24));
             }
-            // 表头三件套所有层级都同步（子面板排序栏/固定按钮同样跟随宽度）
-            if (_sortFlow != null) _sortFlow.Width = w - Dpi.S(12);
-            // 固定按钮 y 跟随所在带：一级面板跟随名称行垂直居中，子面板在排序栏带内（y=7）
-            int pinY = _level == 0 ? (_nameRow != null ? _nameRow.Top + (_nameRow.Height - Dpi.S(18)) / 2 : Dpi.S(2)) : Dpi.S(7);
-            if (_pinBtn != null) _pinBtn.Location = new Point(w - Dpi.S(26), pinY);
-            if (_pinCardBtn != null) _pinCardBtn.Location = new Point(w - Dpi.S(26) - Dpi.S(22), pinY);
             if (_listPanel != null)
             {
                 var lp = (SlimScrollPanel)_listPanel;
-                int sw = lp.CanScroll ? SlimBarW : 0;
                 _listPanel.Width = w - ListPadLr * 2;
-                foreach (var r in _rows) r.Width = w - ListPadLr * 2 - sw;
+                if (_iconPreview)
+                {
+                    _fnLayoutTiles();
+                    int bottom = 0;
+                    foreach (var r in _rows)
+                        if (!r.IsDisposed && r.Visible) bottom = Math.Max(bottom, r.Top + r.Height);
+                    lp.SetContentHeight(Math.Max(bottom, Dpi.S(24)));
+                }
+                else
+                {
+                    int sw = lp.CanScroll ? SlimBarW : 0;
+                    foreach (var r in _rows) r.Width = w - ListPadLr * 2 - sw;
+                }
                 _fnSyncListScroll();
             }
             LayoutFilterBtns();
+        }
+
+        // 图标模式网格几何：缩略图与资源管理器大图标相当，间距与行高比资源管理器更紧凑
+        private void _fnCalcTileGeom(bool withScrollBar)
+        {
+            int availW = Math.Max(Dpi.S(80), _panelW - ListPadLr * 2 - (withScrollBar ? SlimBarW : 0));
+            _tileGap = Dpi.S(2);
+            int minTileW = Dpi.S(84);
+            _tileCols = Math.Max(1, (availW + _tileGap) / (minTileW + _tileGap));
+            _tileW = Math.Max(Dpi.S(64), (availW - (_tileCols - 1) * _tileGap) / _tileCols);
+            // 固定瓦片高度：图标区约 56px（≈资源管理器大图标），两行文件名，不再额外占一行大小
+            _tileH = Dpi.S(92);
+        }
+
+        private void _fnLayoutTiles()
+        {
+            if (!_iconPreview || _listPanel == null) return;
+            _fnCalcTileGeom(((SlimScrollPanel)_listPanel).CanScroll);
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                var r = _rows[i];
+                int x = (i % _tileCols) * (_tileW + _tileGap);
+                int y = (i / _tileCols) * (_tileH + _tileGap);
+                r.Size = new Size(_tileW, _tileH);
+                r.OriginalLeft = x; r.OriginalTop = y; r.OriginalTopSet = true;
+                if (!r.IsDisposed) { r.Location = new Point(x, y); r.Invalidate(); }
+            }
+        }
+
+        // 切换当前文件夹的图标预览模式（与排序记忆彼此独立）
+        private void ToggleIconPreview()
+        {
+            if (string.IsNullOrEmpty(_path)) return;
+            bool next = !Config.GetIconPreview(_path);
+            Config.SetIconPreview(_path, next);
+            Config.Save();
+            RefreshPanel();
+        }
+
+        // 图标模式下显示/隐藏文件名称（全局记忆）
+        private void ToggleIconNames()
+        {
+            Config.IconPreviewShowNames = !Config.IconPreviewShowNames;
+            Config.Save();
+            RefreshPanel();
         }
 
         // 自绘滚动条与列表范围/位置同步（行重建、面板缩放后调用）
@@ -6089,6 +9033,7 @@ namespace HoverExplorer
         {
             CancelHover();
             CancelPreview();
+            SaveCurrentFilter();   // 切换路径前先记下当前文件夹的筛选状态
             string[] entries;
             try { entries = Directory.GetFileSystemEntries(path).Select(e => Path.GetFileName(e)).ToArray(); }
             catch { return false; }
@@ -6101,6 +9046,9 @@ namespace HoverExplorer
                 entries = entries.Take(Config.MaxItems).ToArray();
             Program.DebugLog("[panel] ShowPanel level=" + _level + " lang=" + I18n.Lang + " path=" + path + " entries=" + entries.Length);
             _path = path;
+            _iconPreview = Config.GetIconPreview(path);
+            LoadFilterForPath();   // 同路径刷新/下次展开都沿用记忆的选中与反选
+            StartDirWatch(path);
 
             SuspendLayout();
             // 视觉冻结：刷新前截屏，旧控件销毁后盖住客户区，重建期间不露白底（文件多时重建耗时长）
@@ -6129,32 +9077,53 @@ namespace HoverExplorer
 
             _hlRow = null;
             _kbRow = null;   // 重建销毁行控件，键盘选中行引用一并作废
+            if (_batchRows != null) _batchPaths = _batchRows.Select(r => r.Full).ToList();
             _rows.Clear();
             _sortBtns.Clear();
+            _sortHeaderBtns.Clear();
             _rowEdit = null;   // 重建会销毁编辑框，清掉死引用（rename 按钮才会恢复显示）
             _rowEditRow = null;
+            // 改名条随 Controls 一起销毁；按路径在新行上重绑后再重建
+            _batchBar = null;
+            _batchRows = null;
+            _batchCancel = null;
+            _batchOk = null;
+            _batchStatus = null;
+            _batchInputs.Clear();
 
             int curY = 5;
 
             // ---- 表头（所有层级）：排序栏 + 固定/钉卡按钮——子列表也能直接固定 ----
             // 实际拖动后才固定；单纯点击不固定
+            // 名称行左键：按下不立即进入系统拖动循环（NC 模态循环会破坏"左键长按"手势环境），
+            // 移动超过 4px 才真正拖动；按住不动留给 MiddleHoldBinding 的长按动作
             MouseEventHandler drag = (s, e) =>
             {
                 if (e.Button != MouseButtons.Left) return;
                 // 双击顶部操作栏 = 资源管理器打开当前文件夹（手动判定，见 _fnHeaderDoubleClick）
-                if (_fnHeaderDoubleClick()) { _fnOpenInExplorer(); return; }
+                if (_fnHeaderDoubleClick()) { _hdrDragPending = false; _fnOpenInExplorer(); return; }
+                _hdrDragDown = Cursor.Position;
+                _hdrDragPending = true;
+            };
+            MouseEventHandler hdrDragMove = (s, e) =>
+            {
+                if (!_hdrDragPending) return;
+                if ((Control.MouseButtons & MouseButtons.Left) == 0) { _hdrDragPending = false; return; }
+                if (Math.Abs(Cursor.Position.X - _hdrDragDown.X) <= 4 && Math.Abs(Cursor.Position.Y - _hdrDragDown.Y) <= 4) return;
+                _hdrDragPending = false;
                 var before = Location;
                 NativeMethods.ReleaseCapture(); NativeMethods.SendMessage(Handle, 0xA1, 0x2, 0);
                 // 拖动即固定；但刚取消固定后的 1.2s 内不回钉——用户取消固定后顺手挪正位置的
                 // 二次拖动会被静默重新固定，表现为"取消了固定窗口却迟迟不自动关闭"
                 if (Location != before && !_pinned && Environment.TickCount - _lastUnpinTick > 1200) TogglePinPopup();
             };
+            MouseEventHandler hdrDragUp = (s, e) => { if (e.Button == MouseButtons.Left) _hdrDragPending = false; };
             // 顶部区域空白处右键 = 选项菜单
             MouseEventHandler blankMenu = (s, e) => { if (e.Button == MouseButtons.Right && Program.TrayMenu != null) { _menuOpen = true; Program.TrayMenu.Show(Cursor.Position); } };
 
             // 右侧留 48px 给 _pinCardBtn/_pinBtn：FlowLayoutPanel 不裁切溢出子控件，
             // 占满宽度时 ⧉ 会钻到按钮下面被覆盖；收窄后行尾空白也是拖拽入口
-            var sortFlow = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Location = new Point(6, curY), AutoSize = false, Height = 26, Width = _panelW - 60, BackColor = Config.ListBg };
+            var sortFlow = new BgFlowLayout { FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Location = new Point(6, curY), AutoSize = false, Height = 26, Width = _panelW - 88, BackColor = Config.ListBg };
                 _sortFlow = sortFlow;
                 // 新建文件夹：排序方式左侧的 "+" 按钮（文字色跟随当前列表配色方案）
                 var newFolderBtn = new BorderLabel
@@ -6172,6 +9141,7 @@ namespace HoverExplorer
                 newFolderBtn.Click += (s, e) => NewFolderHere();
                 Tips.Set(newFolderBtn, I18n.T("new_folder"));
                 sortFlow.Controls.Add(newFolderBtn);
+                _sortHeaderBtns.Add(newFolderBtn);
                 foreach (var kv in Config.SortLabels)
                 {
                 var btn = new BorderLabel
@@ -6183,38 +9153,75 @@ namespace HoverExplorer
                     // 同设置窗实时预览样式：ListBg 底 + ListBd 描边（排序条底色同为 ListBg，视觉上仅剩描边）
                     BackColor = Config.ListBg,
                     BorderColor = Config.ListBd,
-                    ForeColor = Config.FG,
+                    ForeColor = Config.ListFg,
                     Cursor = Cursors.Hand,
                     Margin = new Padding(0, 0, 2, 0),
                 };
                     var mode = kv.Key;
+                    btn.MouseEnter += (s, e) =>
+                    {
+                        var b = s as BorderLabel;
+                        if (b == null) return;
+                        b.BackColor = Config.ListHv;
+                        b.Invalidate();
+                    };
+                    btn.MouseLeave += (s, e) =>
+                    {
+                        var b = s as BorderLabel;
+                        if (b == null) return;
+                        // 与 ApplySortBtns 同款：普通态 = ListBg 底 + ListFg 字（激活态由箭头字形指示，不变底色）
+                        b.BackColor = Config.ListBg;
+                        b.ForeColor = Config.ListFg;
+                        b.Invalidate();
+                    };
                     btn.Click += (s, e) => SetSort(mode);
                     Tips.Set(btn, I18n.T("tip_sort"));
                     _sortBtns[mode] = btn;
+                    _sortHeaderBtns.Add(btn);
                     sortFlow.Controls.Add(btn);
                 }
-                // 复制路径并入文件夹名称点击（见 _titleLbl）；排序栏只留排序与刷新
-                // 手动刷新：仅固定面板显示（非固定面板本身随悬停重建，无需刷新）
-                _refreshBtn = new Label
+                // 图标预览模式切换：图片按文件夹显示缩略图；触发区沿用设置里的"大图标触发位置"
+                _iconPreviewBtn = new BorderLabel
                 {
-                    Text = "↻",
+                    Text = _iconPreview ? I18n.T("icon_preview_on") : I18n.T("icon_preview_off"),
                     Font = Config.ListHeaderFont(),
+                    Padding = new Padding(5, 1, 5, 1),
                     AutoSize = true,
+                    // 恒为普通按钮样式（与相邻按钮完全一致）：开/关由字形 ▦/☰ 自指示，不再变底色
                     BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
                     ForeColor = Config.ListFg,
                     Cursor = Cursors.Hand,
                     Margin = new Padding(0, 0, 2, 0),
-                    Padding = new Padding(5, 1, 5, 1),
-                    TextAlign = ContentAlignment.MiddleCenter,
-                    Visible = _pinned,
                 };
-                _refreshBtn.Click += (s, e) => RefreshPanel();
-                Tips.Set(_refreshBtn, I18n.T("refresh"));
-                sortFlow.Controls.Add(_refreshBtn);
+                _iconPreviewBtn.Click += (s, e) => ToggleIconPreview();
+                Tips.Set(_iconPreviewBtn, I18n.T("tip_icon_preview"));
+                _sortHeaderBtns.Add(_iconPreviewBtn);
+                sortFlow.Controls.Add(_iconPreviewBtn);
+                // 显示/隐藏文件名称：紧挨图标预览按钮右侧，仅在图标模式显示；Aa 字形+激活态强调色指示当前显示名称
+                _tileNamesBtn = new BorderLabel
+                {
+                    Text = "Aa",
+                    Font = new Font(Config.ListHeaderFont(), FontStyle.Bold),
+                    Padding = new Padding(4, 1, 4, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = Config.IconPreviewShowNames ? Config.ListAc : Config.ListMu,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = _iconPreview,
+                };
+                _tileNamesBtn.Click += (s, e) => ToggleIconNames();
+                Tips.Set(_tileNamesBtn, I18n.T("tip_icon_names"));
+                _sortHeaderBtns.Add(_tileNamesBtn);
+                sortFlow.Controls.Add(_tileNamesBtn);
+                // 复制路径并入文件夹名称点击（见 _titleLbl）；排序栏只留排序与筛选
+                // 手动刷新 ↻ 已移到右上角固定按钮左侧（见下方 _refreshBtn 创建处）
 
                 // 对话框场景：把多选文件填入当前文件对话框（不提交，仍由用户点打开/保存）。
                 // 表头横向空间有限（排序按钮已占满），正文用"填入"，完整说明放 tooltip
-                _fillDlgBtn = new Label
+                _fillDlgBtn = new BgLabel
                 {
                     Text = I18n.T("dlg_scene_title"),   // 文件对话框场景醒目标题：点击填入
                     Font = new Font(Config.ListHeaderFont(), FontStyle.Bold),
@@ -6236,6 +9243,159 @@ namespace HoverExplorer
                 };
                 Tips.Set(_fillDlgBtn, I18n.T("dlg_fill_tip"));
                 sortFlow.Controls.Add(_fillDlgBtn);
+
+                // 有选中项时代替排序栏出现的常用操作按钮：删除 → 取消选择 → 批量重命名
+                Color topDanger = Color.FromArgb(0xC0, 0x39, 0x2B);
+                _delTopBtn = new BorderLabel
+                {
+                    Text = I18n.T("delete"),
+                    Font = Config.ListHeaderFont(),
+                    Padding = new Padding(6, 1, 6, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = topDanger,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = false,
+                };
+                _delTopBtn.MouseEnter += (s, e) => { _delTopBtn.BorderColor = topDanger; _delTopBtn.Invalidate(); };
+                _delTopBtn.MouseLeave += (s, e) => { _delTopBtn.BorderColor = Config.ListBd; _delTopBtn.Invalidate(); };
+                _delTopBtn.Click += (s, e) => RecycleRows(SelRows());
+                Tips.Set(_delTopBtn, I18n.T("delete_title"));
+                sortFlow.Controls.Add(_delTopBtn);
+
+                _selAllTopBtn = new BorderLabel
+                {
+                    Text = I18n.T("select_all"),
+                    Font = Config.ListHeaderFont(),
+                    Padding = new Padding(6, 1, 6, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = Config.ListFg,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = false,
+                };
+                _selAllTopBtn.MouseEnter += (s, e) => { _selAllTopBtn.BorderColor = Config.ListAc; _selAllTopBtn.Invalidate(); };
+                _selAllTopBtn.MouseLeave += (s, e) => { _selAllTopBtn.BorderColor = Config.ListBd; _selAllTopBtn.Invalidate(); };
+                _selAllTopBtn.Click += (s, e) => SelectAllRows();
+                Tips.Set(_selAllTopBtn, I18n.T("select_all"));
+                sortFlow.Controls.Add(_selAllTopBtn);
+
+                _cancelSelTopBtn = new BorderLabel
+                {
+                    Text = I18n.T("cancel_sel"),
+                    Font = Config.ListHeaderFont(),
+                    Padding = new Padding(6, 1, 6, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = Config.ListFg,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = false,
+                };
+                _cancelSelTopBtn.MouseEnter += (s, e) => { _cancelSelTopBtn.BorderColor = Config.ListAc; _cancelSelTopBtn.Invalidate(); };
+                _cancelSelTopBtn.MouseLeave += (s, e) => { _cancelSelTopBtn.BorderColor = Config.ListBd; _cancelSelTopBtn.Invalidate(); };
+                _cancelSelTopBtn.Click += (s, e) => ClearSel();
+                Tips.Set(_cancelSelTopBtn, I18n.T("cancel_sel"));
+                sortFlow.Controls.Add(_cancelSelTopBtn);
+
+                // 单选一张图片时出现的"设为列表背景"入口
+                _setBgTopBtn = new BorderLabel
+                {
+                    Text = I18n.T("list_bg_set"),
+                    Font = Config.ListHeaderFont(),
+                    Padding = new Padding(6, 1, 6, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = Config.ListFg,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = false,
+                };
+                _setBgTopBtn.MouseEnter += (s, e) => { _setBgTopBtn.BorderColor = Config.ListAc; _setBgTopBtn.Invalidate(); };
+                _setBgTopBtn.MouseLeave += (s, e) => { _setBgTopBtn.BorderColor = Config.ListBd; _setBgTopBtn.Invalidate(); };
+                _setBgTopBtn.Click += (s, e) =>
+                {
+                    if (!CanSetBgFromSelection()) return;
+                    string bgPath = SelRows()[0].Full;
+                    Config.ListBgImage = bgPath;
+                    Config.Save();
+                    ListBgPainter.Invalidate();
+                    Program.ResetBgAutoTimer();
+                    Program.RefreshBgPanels();
+                };
+                Tips.Set(_setBgTopBtn, I18n.T("list_bg_set"));
+                sortFlow.Controls.Add(_setBgTopBtn);
+
+                // 选中的文件夹里含图片时出现的"幻灯片浏览"入口（支持多个文件夹）
+                _slideTopBtn = new BorderLabel
+                {
+                    Text = I18n.T("slide_browse"),
+                    Font = Config.ListHeaderFont(),
+                    Padding = new Padding(6, 1, 6, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = Config.ListFg,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = false,
+                };
+                _slideTopBtn.MouseEnter += (s, e) => { _slideTopBtn.BorderColor = Config.ListAc; _slideTopBtn.Invalidate(); };
+                _slideTopBtn.MouseLeave += (s, e) => { _slideTopBtn.BorderColor = Config.ListBd; _slideTopBtn.Invalidate(); };
+                _slideTopBtn.Click += (s, e) =>
+                {
+                    var pics = _fnCollectSlidePics();
+                    if (pics.Count == 0) return;
+                    PreviewForm.OpenSlideshow(pics);
+                };
+                Tips.Set(_slideTopBtn, I18n.T("slide_browse"));
+                sortFlow.Controls.Add(_slideTopBtn);
+
+                // 多选 ≥2 时出现的"批量重命名"入口（圆角描边，与表头按钮同族）
+                _batchTopBtn = new BorderLabel
+                {
+                    Text = I18n.T("batch_rename"),
+                    Font = Config.ListHeaderFont(),
+                    Padding = new Padding(6, 1, 6, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = Config.ListFg,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = false,
+                };
+                _batchTopBtn.MouseEnter += (s, e) => { _batchTopBtn.BorderColor = Config.ListAc; _batchTopBtn.Invalidate(); };
+                _batchTopBtn.MouseLeave += (s, e) => { _batchTopBtn.BorderColor = Config.ListBd; _batchTopBtn.Invalidate(); };
+                _batchTopBtn.Click += (s, e) => F2Rename();
+                Tips.Set(_batchTopBtn, I18n.T("tip_batch_rename"));
+                sortFlow.Controls.Add(_batchTopBtn);
+                // 区间选择：已选首尾之间存在未选行时出现，点击把中间全部补选
+                _rangeTopBtn = new BorderLabel
+                {
+                    Text = I18n.T("range_select"),
+                    Font = Config.ListHeaderFont(),
+                    Padding = new Padding(6, 1, 6, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = Config.ListFg,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = false,
+                };
+                _rangeTopBtn.MouseEnter += (s, e) => { _rangeTopBtn.BorderColor = Config.ListAc; _rangeTopBtn.Invalidate(); };
+                _rangeTopBtn.MouseLeave += (s, e) => { _rangeTopBtn.BorderColor = Config.ListBd; _rangeTopBtn.Invalidate(); };
+                _rangeTopBtn.Click += (s, e) => SelectRangeFill();
+                Tips.Set(_rangeTopBtn, I18n.T("tip_range_select"));
+                sortFlow.Controls.Add(_rangeTopBtn);
+                UpdateBatchTopBtn();
                 // 表头带高度随字体自适应：取最高子项 + 6px，各按钮（含 ↻）在带内纵向居中，
                 // 调大表头字号时文字仍在背景条中央而不是贴顶被裁
                 int bandH = Dpi.S(26);
@@ -6257,7 +9417,7 @@ namespace HoverExplorer
                 // 固定按钮：一级面板名称行在最顶部 → 叠在名称行右端（底色随名称行 ListBg）；
                 // 子面板排序栏在最顶部 → 叠在排序栏带内（ListHdbg）。必须 BringToFront，否则被后加的名称行盖住
                 int pinY = _level == 0 ? Dpi.S(2) : Dpi.S(7);
-                _pinBtn = new Label
+                _pinBtn = new BgLabel
                 {
                     Size = Dpi.Sz(20, 18),
                     AutoSize = false,
@@ -6269,12 +9429,48 @@ namespace HoverExplorer
                 Tips.Set(_pinBtn, I18n.T("tip_pin_panel"));
                 _pinBtn.Click += (s, e) => TogglePinPopup();
                 Controls.Add(_pinBtn);
-
-                _pinCardBtn = new Label
+                // 手动刷新 ↻：仅固定面板显示，固定在右上角 📌 固定按钮左侧（与按钮同高、纵向对齐）。
+                // 用系统字体图标（Segoe MDL2 Refresh = E72C，与 ✕ 同源）：微软官方矢量字形，无手绘几何偏差
+                _refreshBtn = new BgLabel
                 {
                     Size = Dpi.Sz(20, 18),
                     AutoSize = false,
-                    Location = new Point(_panelW - Dpi.S(26) - Dpi.S(22), pinY),
+                    BackColor = Config.ListBg,
+                    Text = "\uE72C",   // Segoe MDL2 Assets: Refresh
+                    Font = new Font("Segoe MDL2 Assets", 9.5f),
+                    ForeColor = Config.ListFg,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    Cursor = Cursors.Hand,
+                    Visible = _pinned,
+                };
+                _refreshBtn.Click += (s, e) => RefreshPanel();
+                Tips.Set(_refreshBtn, I18n.T("refresh"));
+                Controls.Add(_refreshBtn);
+
+                // 置顶开关：↻ 左侧（与收藏列表同款：横线+上箭头，开=实心）。悬停面板默认 TopMost，点击后允许被其他窗口覆盖
+                _topBtn = new BgLabel
+                {
+                    Size = Dpi.Sz(20, 18),
+                    AutoSize = false,
+                    BackColor = Config.ListBg,
+                    Cursor = Cursors.Hand,
+                };
+                _topBtn.Paint += (s, e) => PreviewForm.PaintTopBtn(e.Graphics, new Rectangle(Point.Empty, _topBtn.Size), Config.PanelTopMost, Config.ListFg);
+                _topBtn.Click += (s, e) =>
+                {
+                    bool on = !Config.PanelTopMost;   // 与按钮显示同源：按记住的状态切换，不读实时样式位
+                    Config.PanelTopMost = on;         // 记住置顶状态（面板/预览共用）
+                    foreach (var p in Program.Panels) if (!p.IsDisposed) p.ApplyTopMostState(on);
+                    Program.SaveConfigDebounced();
+                };
+                Tips.Set(_topBtn, I18n.T("tip_topmost"));
+                Controls.Add(_topBtn);
+
+                // 固定为桌面卡片按钮：与重命名/复制一起排在名称行左侧（与行内操作按钮顺序一致）
+                _pinCardBtn = new BgLabel
+                {
+                    Size = Dpi.Sz(18, 18),
+                    AutoSize = false,
                     BackColor = Config.ListBg,
                     Image = PreviewForm.PinLaunchIcon(false, Config.ListFg),
                     Cursor = Cursors.Hand,
@@ -6295,10 +9491,11 @@ namespace HoverExplorer
                 // 在浅色主题下呈粉红一圈，与面板割裂
                 // 名称行高度随标题字体自适应：调大字号时文字仍在条内纵向居中不被裁
                 int nameRowH = Math.Max(Dpi.S(22), TextRenderer.MeasureText("Ag", Config.ListTitleFont()).Height + Dpi.S(6));
-                _nameRow = new Panel { BackColor = Config.ListBg, Tag = "noTint", Location = new Point(Dpi.S(6), curY), Size = new Size(_panelW - Dpi.S(12), nameRowH) };
+                _nameRow = new BgPanel { BackColor = Config.ListBg, Tag = "noTint", Location = new Point(Dpi.S(6), curY), Size = new Size(_panelW - Dpi.S(12), nameRowH) };
                 // 条目计数小字：紧跟文件夹名文字之后显示，高度与名称/编辑按钮对齐（18px，同 y）
-                // 名称行左侧两个 18px 按钮（⧉ 复制路径 + ✎ 重命名）各带 2px 间隙 = 40px
-                int headBtnsW = Dpi.S(40);
+                // 名称行左侧三个 18px 按钮（✎ 重命名 + ⧉ 复制路径 + ⧉ 固定为桌面卡片）各带 2px 间隙 = 60px
+                // 顺序与列表行操作按钮一致：重命名 → 复制 → 固定为桌面卡片
+                int headBtnsW = Dpi.S(60);
                 int editX = _panelW - Dpi.S(12) - Dpi.S(18);
                 string countText = originalCount > 0 ? I18n.T("panel_status_count", originalCount) : "";
                 var countFont = Config.ListMetaFont();
@@ -6341,12 +9538,15 @@ namespace HoverExplorer
                     UseCompatibleTextRendering = true,
                     TextAlign = ContentAlignment.MiddleLeft,
                     Cursor = Cursors.Hand,
-                    Location = new Point(headBtnsW, Dpi.S(2)),   // ⧉ 与 ✎ 在名称行最左侧，标题从两个按钮右侧起
+                    Location = new Point(headBtnsW, Dpi.S(2)),   // ✎/⧉/⧉ 在名称行最左侧，标题从按钮组右侧起
                     Size = new Size(Math.Max(Dpi.S(40), editX - headBtnsW - countW), nameRowH - Dpi.S(4)),
                 };
                 var titleDown = new Point(int.MinValue, int.MinValue);
                 bool titleDbl = false;   // 手动双击已触发：随后的抬起不再走单击复制路径
                 bool titleDragging = false;   // 按住标题拖动过面板：抬起时不再复制路径
+                MiddleHoldBinding.Attach(_titleLbl,
+                    () => Config.MidClickListTitleAction, () => Config.MidHoldListTitleAction,
+                    () => _path, () => BeginTitleRename);
                 _titleLbl.MouseDown += (s, e) =>
                 {
                     titleDown = e.Location;
@@ -6393,18 +9593,34 @@ namespace HoverExplorer
                 };
                 // 标题提示：完整路径 + 点击复制说明（统一走 Tips，受开关控制）
                 Tips.Set(_titleLbl, path + "\n" + I18n.T("copy_path"));
-                // ⧉ 复制路径：放在 ✎ 重命名按钮左边，点击即复制当前面板目录的完整路径
-                _copyBtn = new Label
+                // ✎ 重命名按钮移到最左，与列表行操作按钮顺序（重命名 → 复制 → 固定为桌面卡片）一致
+                _editBtn = new BgLabel
                 {
-                    BackColor = Config.ListBg,
-                    Image = PreviewForm.CopyIcon(Config.ListFg),
+                    BackColor = Config.ListBg,   // 移除按钮底色：与名称行底色一致，悬停时才提亮
+                    Image = PreviewForm.EditIcon(Config.ListFg),
                     Size = Dpi.Sz(18, 18),
                     AutoSize = false,
                     Cursor = Cursors.Hand,
                     Location = new Point(0, (nameRowH - Dpi.S(18)) / 2),
                     TextAlign = ContentAlignment.MiddleCenter,
                 };
-                _copyBtn.MouseEnter += (s, e) => _copyBtn.BackColor = Config.ListBtnHv;
+                // 悬停提亮一档，与列表行内按钮组保持一致的反馈
+                _editBtn.MouseEnter += (s, e) => _editBtn.BackColor = Config.ListHv;
+                _editBtn.MouseLeave += (s, e) => _editBtn.BackColor = Config.ListBg;
+                Tips.Set(_editBtn, I18n.T("tip_rename_dir"));
+                _editBtn.Click += (s, e) => BeginTitleRename();
+                // ⧉ 复制路径：位于重命名右侧，点击即复制当前面板目录的完整路径
+                _copyBtn = new BgLabel
+                {
+                    BackColor = Config.ListBg,
+                    Image = PreviewForm.CopyIcon(Config.ListFg),
+                    Size = Dpi.Sz(18, 18),
+                    AutoSize = false,
+                    Cursor = Cursors.Hand,
+                    Location = new Point(Dpi.S(20), (nameRowH - Dpi.S(18)) / 2),
+                    TextAlign = ContentAlignment.MiddleCenter,
+                };
+                _copyBtn.MouseEnter += (s, e) => _copyBtn.BackColor = Config.ListHv;
                 _copyBtn.MouseLeave += (s, e) => _copyBtn.BackColor = Config.ListBg;
                 Tips.Set(_copyBtn, I18n.T("copy_path"));
                 _copyBtn.Click += (s, e) =>
@@ -6412,22 +9628,10 @@ namespace HoverExplorer
                     if (string.IsNullOrEmpty(_path)) return;
                     try { Clipboard.SetText(_path); ShowToast(I18n.T("copied")); } catch { }
                 };
-                _editBtn = new Label
-                {
-                    BackColor = Config.ListBg,   // 移除按钮底色：与名称行底色一致，悬停时才提亮
-                    Image = PreviewForm.EditIcon(Config.ListFg),
-                    Size = Dpi.Sz(18, 18),
-                    AutoSize = false,
-                    Cursor = Cursors.Hand,
-                    // 重命名按钮在复制按钮右侧（标题/计数依次排其后）
-                    Location = new Point(Dpi.S(20), (nameRowH - Dpi.S(18)) / 2),
-                    TextAlign = ContentAlignment.MiddleCenter,
-                };
-                // 悬停提亮一档，与列表行内按钮组保持一致的反馈
-                _editBtn.MouseEnter += (s, e) => _editBtn.BackColor = Config.ListBtnHv;
-                _editBtn.MouseLeave += (s, e) => _editBtn.BackColor = Config.ListBg;
-                Tips.Set(_editBtn, I18n.T("tip_rename_dir"));
-                _editBtn.Click += (s, e) => BeginTitleRename();
+                // 固定为桌面卡片：从右上角移到名称行左侧第三个位置（接在重命名、复制之后）
+                _pinCardBtn.Location = new Point(Dpi.S(40), (nameRowH - Dpi.S(18)) / 2);
+                _pinCardBtn.MouseEnter += (s, e) => _pinCardBtn.BackColor = Config.ListHv;
+                _pinCardBtn.MouseLeave += (s, e) => _pinCardBtn.BackColor = Config.ListBg;
                 _nameEdit = new TextBox
                 {
                     Font = Config.ListTitleFontReg(),
@@ -6449,17 +9653,29 @@ namespace HoverExplorer
                 _nameEdit.LostFocus += (s, e) => { if (_nameEdit.Visible) EndTitleRename(true); };
                 // 名称行与表头排序栏调换位置后，面板顶部空白在名称行：空白处同样可拖动移动/右键选项菜单
                 _nameRow.MouseDown += drag;
+                _nameRow.MouseMove += hdrDragMove;
+                _nameRow.MouseUp += hdrDragUp;
                 _nameRow.MouseUp += blankMenu;
                 _countLbl.MouseDown += drag;    // 计数小字无自身点击行为，同样作为拖拽入口
+                _countLbl.MouseMove += hdrDragMove;
+                _countLbl.MouseUp += hdrDragUp;
                 _countLbl.MouseUp += blankMenu;
                 _resLbl.MouseDown += drag;
+                _resLbl.MouseMove += hdrDragMove;
+                _resLbl.MouseUp += hdrDragUp;
                 _resLbl.MouseUp += blankMenu;
+                // 列表标题栏（名称行整条，含计数/资源小字）：中键单击/长按快捷操作
+                foreach (var hdrCtl in new Control[] { _nameRow, _countLbl, _resLbl })
+                    MiddleHoldBinding.Attach(hdrCtl,
+                        () => Config.MidClickListHeaderAction, () => Config.MidHoldListHeaderAction,
+                        () => _path, () => BeginTitleRename);
                 _nameRow.Controls.Add(_titleLbl);
                 _nameRow.Controls.Add(_countLbl);
                 _nameRow.Controls.Add(_resLbl);
                 Tips.Set(_resLbl, I18n.T("resource_tip"));
-                _nameRow.Controls.Add(_copyBtn);
                 _nameRow.Controls.Add(_editBtn);
+                _nameRow.Controls.Add(_copyBtn);
+                _nameRow.Controls.Add(_pinCardBtn);
                 _nameRow.Controls.Add(_nameEdit);
                 // 资源占用：设置开启时在计数右侧显示（采样器全局共享，1 秒刷新）
                 if (Config.ShowResourceUsage)
@@ -6478,12 +9694,13 @@ namespace HoverExplorer
                 // 固定按钮跟随名称行垂直居中（创建时用临时 y，名称行调换位置后校正）
                 int pinY0 = sortBandTop + (nameRowH - Dpi.S(18)) / 2;
                 if (_pinBtn != null) _pinBtn.Top = pinY0;
-                if (_pinCardBtn != null) _pinCardBtn.Top = pinY0;
+                _fnLayoutRefreshBtn();
+                LayoutTitleCount();   // 右侧按钮就位后重排，资源文字按按钮实际位置让位
 
                 // 搜索框：默认隐藏，Ctrl+F 才展开（常驻输入框会带来假焦点/IME 遮挡问题）
                 // 搜索框跟随列表配色（ListBg/ListMu/ListFg/ListHdbg）：主题色经 tint 只换
                 // 浅色基调，深色方案下背景/边框会残留浅色；Tag=noTint 防止 tint 再改写
-                _searchBorder = new Panel { BackColor = Config.ListHdbg, Tag = "noTint", Location = new Point(Dpi.S(6), 0), Size = new Size(_panelW - Dpi.S(12), Dpi.S(22)), Visible = false };
+                _searchBorder = new BgPanel { BackColor = Config.ListHdbg, Tag = "noTint", Location = new Point(Dpi.S(6), 0), Size = new Size(_panelW - Dpi.S(12), Dpi.S(22)), Visible = false };
                 _searchBox = new TextBox
                 {
                     Text = I18n.T("search"),
@@ -6681,10 +9898,14 @@ namespace HoverExplorer
             long maxFileSize = 0;
             using (var g = CreateGraphics())
             {
-                foreach (var name in entries)
+                // 图标模式宽度由配置/表头决定，不必逐条测长文件名
+                if (!_iconPreview)
                 {
-                    var sz = g.MeasureString(name, font);
-                    if (sz.Width + Dpi.S(36) > maxW) maxW = (int)sz.Width + Dpi.S(36);
+                    foreach (var name in entries)
+                    {
+                        var sz = g.MeasureString(name, font);
+                        if (sz.Width + Dpi.S(36) > maxW) maxW = (int)sz.Width + Dpi.S(36);
+                    }
                 }
                 // 预取文件大小 / 文件夹子项数（仅 NTFS 元数据，不读文件内容）
 
@@ -6697,9 +9918,9 @@ namespace HoverExplorer
                     {
                         if (isDir)
                         {
-                            // 大文件夹（数百子目录）逐个 GetFileSystemEntries 会枚举数百次目录，
-                            // 是"收藏列表大文件夹打开慢"的根因。用 TTL 缓存子项数，重复悬停秒开。
-                            sizeTexts[i] = GetCachedDirCount(full) + " " + I18n.T("items");
+                            // 图标模式不显示"N 项"，省掉大文件夹逐项枚举
+                            if (!_iconPreview)
+                                sizeTexts[i] = GetCachedDirCount(full) + " " + I18n.T("items");
                         }
                         else
                         {
@@ -6729,6 +9950,8 @@ namespace HoverExplorer
             int cfgPanelW = Config.PanelWidth > 0 ? Dpi.S(Config.PanelWidth) : 0;
             if (cfgPanelW >= Dpi.S(200)) maxW = cfgPanelW;
             if (maxW > Math.Max(Dpi.S(400), cfgPanelW)) maxW = Math.Max(Dpi.S(400), cfgPanelW);
+            // 图标预览至少留出两列缩略图的宽度（除非已固定/手动拖过）
+            if (_iconPreview && maxW < Dpi.S(280) && !(_pinned && _pinnedW > 0)) maxW = Dpi.S(280);
             // 已固定的面板沿用固定时的宽度：条目少的目录刷新后不该被拉回默认宽度
             if (_pinned && _pinnedW > 0) maxW = _pinnedW;
             _panelW = maxW;
@@ -6746,12 +9969,15 @@ namespace HoverExplorer
             // 不再按换行后的行数计算行高
             var rowHeights = new List<int>(entries.Length);
             for (int i = 0; i < entries.Length; i++) rowHeights.Add(rowH);
+            if (_iconPreview) _fnCalcTileGeom(false);
             int ry = 0;
             for (int i = 0; i < entries.Length; i++)
             {
                 string name = entries[i];
                 string full = Path.Combine(path, name);
                 bool isDir = dirFlags[i];
+                int tileX = _iconPreview ? (i % _tileCols) * (_tileW + _tileGap) : 0;
+                int tileY = _iconPreview ? (i / _tileCols) * (_tileH + _tileGap) : ry;
                 var row = new RowLabel
                 {
                     Full = full,
@@ -6769,8 +9995,13 @@ namespace HoverExplorer
                     UseCompatibleTextRendering = true,
                     BackColor = Config.BG,
                     ForeColor = Config.FG,
-                    Location = new Point(0, ry),
-                    Size = new Size(_panelW - ListPadLr * 2, rowHeights[i]),
+                    TileMode = _iconPreview,
+                    TileThumbPx = Dpi.S(72),
+                    OriginalLeft = tileX,
+                    OriginalTop = tileY,
+                    OriginalTopSet = true,
+                    Location = new Point(tileX, tileY),
+                    Size = _iconPreview ? new Size(_tileW, _tileH) : new Size(_panelW - ListPadLr * 2, rowHeights[i]),
                     Icon = GetIcon(full, isDir),
                     SizeText = sizeTexts[i],
                     SizeFont = metaFont,
@@ -6786,33 +10017,48 @@ namespace HoverExplorer
                 row.ForeColor = Config.ListFg;
                 row.OrigBg = row.BackColor;
                 row.OrigFg = row.ForeColor;
-                Tips.Set(row, name);   // 悬停行时沿用底部提示条显示文件名
+                // 悬停行：标题=文件名，元信息=大小/子项数 · 所在目录 · 修改日期（更详细）
+                string parentName = ShowName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                string dateStr = "";
+                try { dateStr = File.GetLastWriteTime(full).ToString("yyyy-MM-dd"); } catch { }
+                Tips.Set(row, name, (sizeTexts[i] ?? "") + " · " + parentName + " · " + dateStr);
                 row.MouseEnter += (s, e) => OnRowEnter(row);
                 row.MouseLeave += (s, e) => OnRowLeave(row);
                 row.MouseDown += (s, e) => OnRowDown(row, e);
+                MiddleHoldBinding.Attach(row,
+                    () => Config.MidClickListRowAction, () => Config.MidHoldListRowAction,
+                    () => row.Full, () => new Action(delegate { BeginRowRename(row); }));
                 row.MouseMove += (s, e) => OnRowMove(row, e);
                 row.MouseUp += (s, e) => OnRowUp(row, e);
                 row.GiveFeedback += (s, e) =>
                 {
-                    // 拖拽指针反馈：不可放置=禁止圈（拖拽仍在进行，防止误以为已结束），
-                    // Shift=移动(纯箭头)，默认=复制(箭头+加号)
+                    // 拖拽指针反馈：以目标 DragOver 返回的 e.Effect 为准，复制=“复制”，移动=“移动”，
+                    // 不可放置=禁止圈（拖拽仍在进行，防止误以为已结束）；不再用 Shift 猜测语义
                     e.UseDefaultCursors = false;
                     if (e.Effect == DragDropEffects.None) { Cursor.Current = DropNoneCursor; return; }
-                    bool move = (Control.ModifierKeys & Keys.Shift) == Keys.Shift;
+                    bool move = (e.Effect & DragDropEffects.Move) != 0 && (e.Effect & DragDropEffects.Copy) == 0;
                     Cursor.Current = move ? DropMoveCursor : DropCopyCursor;
                 };
                 row.MouseClick += (s, e) => { if (e.Button == MouseButtons.Right) PopupMenu(row, e); };
                 if (isDir)
                 {
                     row.AllowDrop = true;
-                    row.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effect = (e.KeyState & 4) != 0 ? DragDropEffects.Move : DragDropEffects.Copy; row.BackColor = Config.ListDrop; } };
-                    row.DragOver += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effect = (e.KeyState & 4) != 0 ? DragDropEffects.Move : DragDropEffects.Copy; ScheduleDragSub(row); } };
+                    // 与资源管理器一致：拖到同列表文件夹默认移动，按住 Ctrl 复制，Shift 不参与
+                    row.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effect = (e.KeyState & 8) != 0 ? DragDropEffects.Copy : DragDropEffects.Move; row.BackColor = Config.ListDrop; } };
+                    row.DragOver += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effect = (e.KeyState & 8) != 0 ? DragDropEffects.Copy : DragDropEffects.Move; ScheduleDragSub(row); } };
                     row.DragLeave += (s, e) => { CancelDragSub(row); ApplySel(row); };
                     row.DragDrop += (s, e) => { CancelDragSub(); OnDrop(row, e); };
                 }
                 ((SlimScrollPanel)_listPanel).AddContent(row);
                 _rows.Add(row);
-                ry += rowHeights[i];
+                ry = _iconPreview ? Math.Max(ry, tileY + _tileH + _tileGap) : tileY + rowH;
+            }
+            if (_iconPreview && ry > 0) ry -= _tileGap;
+            if (_batchPaths != null && _batchPaths.Count > 0)
+            {
+                var bmap = new HashSet<string>(_batchPaths, StringComparer.OrdinalIgnoreCase);
+                _batchRows = _rows.Where(r => bmap.Contains(r.Full)).ToList();
+                if (_batchRows.Count == 0) { _batchRows = null; _batchPaths = null; }
             }
             if (entries.Length == 0)
             {
@@ -6845,14 +10091,17 @@ namespace HoverExplorer
             ((SlimScrollPanel)_listPanel).SetContentHeight(contentH);
             // 行右侧按“实际是否出现滚动条”让位（此前只在新建超高一条路径收缩：
             // 固定面板沿用记忆高度、内容后来变多等场景会漏——滚动条压住行尾“xx 项”的根因）
-            if (((SlimScrollPanel)_listPanel).CanScroll)
+            if (_iconPreview)
+                _fnLayoutTiles();
+            else if (((SlimScrollPanel)_listPanel).CanScroll)
                 foreach (var r in _rows) r.Width = _panelW - ListPadLr * 2 - SlimBarW;
             _fnSyncListScroll();
             // 底部状态栏：占位防止 grip 挡住最后一行删除按钮；左侧计数，右侧实际格式（扩展名）筛选标签
             int statusRowH = Dpi.S(18);
             _filterBtns.Clear();
-            var btnFont = Config.ListChipFont();
-            var statusFont = Config.ListChipFont();
+            // 底部格式筛选文字跟随"表头"字体（设置页表头行改字体/字号后即时生效）
+            var btnFont = Config.ListHeaderFont();
+            var statusFont = Config.ListHeaderFont();
             // 统计列表内实际出现的格式：文件夹单独一类，文件按实际扩展名
             // （设置关闭"列表底部格式筛选"时不统计：不创建格式标签，状态栏只留一行作拖动/搜索入口）
             var extCount = new Dictionary<string, int>();
@@ -6866,6 +10115,11 @@ namespace HoverExplorer
                     extCount[ext]++;
                 }
             }
+            // 记忆的筛选格式可能已被删光（对应按钮会随之消失）：失效的选中/排除自动清除，
+            // 否则筛选仍生效而入口没了，列表看似"空白"
+            if (_filterSelected.RemoveWhere(k => !extCount.ContainsKey(k)) > 0 ||
+                _filterExcluded.RemoveWhere(k => !extCount.ContainsKey(k)) > 0)
+                SaveCurrentFilter();
             // 出现次数多的排前面，同数按名称排序
             var kindList = extCount.OrderByDescending(p => p.Value).ThenBy(p => p.Key).Select(p => p.Key).ToList();
             int btnH = Dpi.S(16), btnGap = Dpi.S(4);
@@ -6882,18 +10136,21 @@ namespace HoverExplorer
                 flowX += bw + btnGap;
             }
             int statusH = statusRows * statusRowH;
-            ClientSize = new Size(_panelW, needH + statusH + ListPadBottom);
+            // 改条已在独立 PreviewForm 里，不再增加 PopupForm 高度
+            int barH = 0;
+            int statusY = needH + barH;
+            ClientSize = new Size(_panelW, needH + barH + statusH + ListPadBottom);
             // 圆角描边模式下 ClientSize 写入口会做内缩补偿，实际宽度与 _panelW 有偏差：
             // 不校正的话首弹时名称行右端的计数/重命名按钮会被裁掉一半（拖宽后 SyncWidth 才修正）
             if (ClientSize.Width != _panelW) SyncWidth(ClientSize.Width);
             Program.DebugLog("[filter-btn] needH=" + needH + " statusH=" + statusH + " kindList=" + string.Join(",", kindList) + " rows=" + _rows.Count);
-            _statusLbl = new Label
+            _statusLbl = new BgLabel
             {
-                Location = new Point(Dpi.S(6), needH),
+                Location = new Point(Dpi.S(6), statusY),
                 Size = new Size(availW, statusH),
                 Text = "",
                 Font = statusFont,
-                ForeColor = Config.ListMu,
+                ForeColor = Config.ListHint,
                 BackColor = Config.ListBg,   // 状态栏不再显示深色条，与列表画布同色
                 TextAlign = ContentAlignment.MiddleLeft,
             };
@@ -6935,10 +10192,13 @@ namespace HoverExplorer
                     Cursor = Cursors.Hand,
                     Tag = kind,
                 };
+                btn.MouseEnter += FilterBtnMouseEnter;
                 btn.MouseDown += FilterBtnMouseDown;
                 btn.MouseUp += FilterBtnMouseUp;
                 btn.MouseLeave += FilterBtnMouseLeave;
                 btn.Click += FilterBtnClick;
+                // 悬停格式标签：提示上移到标签上方（不挡按钮），标题=筛选说明，元信息=操作方式
+                Tips.Set(btn, "仅显示 " + ChipText(kind) + " 格式", "点击切换只看/全部 · 长按反选排除");
                 Controls.Add(btn);
                 _filterBtns.Add(btn);
                 btn.BringToFront(); // 后于状态栏添加，必须提到最上层，否则被不透明的状态栏盖住不可见
@@ -6959,7 +10219,7 @@ namespace HoverExplorer
             {
                 Color lbg = LevelBgColor(_level);
                 Action<Control> tint = null;
-                tint = (ctl) => { if ((ctl.Tag as string) != "noTint" && ctl.BackColor == Config.BG && !_filterBtns.Contains(ctl)) ctl.BackColor = lbg; foreach (Control cc in ctl.Controls) tint(cc); };
+                tint = (ctl) => { if ((ctl.Tag as string) != "noTint" && ctl.BackColor == Config.BG && !_filterBtns.Contains(ctl as BorderLabel)) ctl.BackColor = lbg; foreach (Control cc in ctl.Controls) tint(cc); };
                 tint(this);
             }
 
@@ -7007,7 +10267,9 @@ namespace HoverExplorer
             _searchBorder.Width = _panelW - 12;
             _searchBox.Width = _panelW - 14;
             _searchBorder.Location = new Point(6, listBottom);
-            _statusLbl.Location = new Point(6, listBottom + (on ? dh : 0));
+            int batchH = _batchBar != null ? BatchBarH() : 0;
+            if (_batchBar != null) _batchBar.Location = new Point(_batchBar.Left, _batchBar.Top + (on ? dh : -dh));
+            _statusLbl.Location = new Point(6, listBottom + (on ? dh : 0) + batchH);
             LayoutFilterBtns();
             _searchBorder.Visible = on;
             ClientSize = new Size(_panelW, ClientSize.Height + (on ? dh : -dh));
@@ -7035,6 +10297,21 @@ namespace HoverExplorer
             if (keyData == (Keys.Control | Keys.F)) { ToggleSearch(); return true; }
             if (keyData == (Keys.Control | Keys.S)) { ToggleSearch(); return true; }
             if (keyData == Keys.Escape && SearchActive) { ToggleSearch(); return true; }
+            if (keyData == Keys.Escape && _multiSelMode) { ClearSel(); return true; }
+            if (keyData == Keys.F2 && _rowEdit == null) { F2Rename(); return true; }
+            bool listFocus = (_batchBar == null || !_batchBar.Visible) && !SearchActive && _rowEdit == null &&
+                             _listPanel != null && _listPanel.Visible && !(ActiveControl is TextBox);
+            if (listFocus && keyData == (Keys.Control | Keys.A))
+            {
+                SelectAllRows();
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.Z) && !(ActiveControl is TextBox) && listFocus && _undoStack.Count > 0)
+            {
+                var undo = _undoStack.Pop();
+                try { undo(); } catch (Exception ex) { Program.Log("[撤销失败] " + ex.Message); }
+                return true;
+            }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
@@ -7076,6 +10353,25 @@ namespace HoverExplorer
             Program.RefreshPanelsShowing(dir, null);
             Program.DebugLog("[rename] " + src + " -> " + dst);
             return true;
+        }
+
+        // 中键快捷动作的通用改名入口：触发区等没有就地改名框的区域使用
+        internal static void RenameInteractive(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            string oldName;
+            try { oldName = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)); }
+            catch { return; }
+            if (string.IsNullOrEmpty(oldName)) return;
+            NativeMethods.POINT p;
+            NativeMethods.GetCursorPos(out p);
+            using (var dlg = new RenameDialog(oldName, p.X, p.Y))
+            {
+                if (dlg.ShowDialog() != DialogResult.OK || string.IsNullOrEmpty(dlg.NewName) || dlg.NewName == oldName) return;
+                string dir = Path.GetDirectoryName(path);
+                if (RenamePath(path, dlg.NewName) && !string.IsNullOrEmpty(dir))
+                    Program.RebasePaths(path, Path.Combine(dir, dlg.NewName));
+            }
         }
 
         // 顶部名称就地改名：改的是面板自己的根目录，成功后要更新 _path / 标题 / 子面板路径
@@ -7166,10 +10462,17 @@ namespace HoverExplorer
             if (_previewForm != null) _previewForm.RestoreContentTo(oldPath, newPath);
         }
 
+        // 当前面板生效排序：优先该文件夹的独立记忆，否则用全局默认
+        private void _fnFolderSort(out string mode, out bool desc)
+        {
+            Config.GetFolderSort(_path, out mode, out desc);
+        }
+
         private void SortEntries(string path, ref string[] entries)
         {
-            string mode = SortMode;
-            bool desc = SortDesc;
+            string mode;
+            bool desc;
+            Config.GetFolderSort(path, out mode, out desc);
             int n = entries.Length;
             var isDir = new bool[n];
             var sizes = new long[n];
@@ -7205,11 +10508,14 @@ namespace HoverExplorer
 
         private void ApplySortBtns()
         {
+            string mode;
+            bool desc;
+            _fnFolderSort(out mode, out desc);
             foreach (var kv in _sortBtns)
             {
-                bool on = kv.Key == SortMode;
+                bool on = kv.Key == mode;
                 kv.Value.Text = Config.SortLabels[kv.Key];
-                kv.Value.SortArrow = on ? (SortDesc ? 2 : 1) : 0;
+                kv.Value.SortArrow = on ? (desc ? 2 : 1) : 0;
                 // 激活态不用背景/变色：三角形箭头已指示当前排序，所有按钮统一 ListBg 底 + ListFg 文字
                 kv.Value.BackColor = Config.ListBg;
                 kv.Value.ForeColor = Config.ListFg;
@@ -7219,9 +10525,13 @@ namespace HoverExplorer
 
         private void SetSort(string mode)
         {
-            if (SortMode == mode) SortDesc = !SortDesc;
-            else SortMode = mode;
-            Config.Save();   // 排列方式持久化：重启后沿用
+            string curMode;
+            bool curDesc;
+            _fnFolderSort(out curMode, out curDesc);
+            bool desc = curMode == mode ? !curDesc : curDesc;
+            // 只为该文件夹单独记住与全局默认不同的排序；与默认一致则清除覆盖
+            Config.SetFolderSort(_path, mode, desc);
+            Config.Save();
             ApplySortBtns();
             if (OnSortChange != null) OnSortChange();
         }
@@ -7280,19 +10590,25 @@ namespace HoverExplorer
                 if (kind == null) continue;
                 if (_filterSelected.Contains(kind))
                 {
-                    btn.BackColor = Config.ListHdbg;   // 激活 = 加深底色（不用蓝色强调）
-                    btn.ForeColor = Config.ListFg;
+                    // 选中态用"选中背景/文字"（hdbg 已无对应视觉元素，曾导致选中与常态同色）
+                    btn.BackColor = Config.ListSel;
+                    btn.ForeColor = Config.ListSelFg;
+                    btn.BorderColor = Config.ListSel;
                 }
                 else if (_filterExcluded.Contains(kind))
                 {
-                    btn.BackColor = Config.ListBg;
-                    btn.ForeColor = Color.Gray;
+                    // 反选（排除）态：与选中态颜色对调——选中文字色作底、选中背景色作字
+                    btn.BackColor = Config.ListSelFg;
+                    btn.ForeColor = Config.ListSel;
+                    btn.BorderColor = Config.ListSelFg;
                 }
                 else
                 {
                     btn.BackColor = Config.ListBg;
                     btn.ForeColor = Config.ListFg;
+                    btn.BorderColor = Config.ListBd;
                 }
+                btn.Invalidate();
             }
         }
 
@@ -7328,11 +10644,34 @@ namespace HoverExplorer
             _fnStopFilterHold();
         }
 
+        private void FilterBtnMouseEnter(object s, EventArgs e)
+        {
+            // 悬停用"悬停高亮"配色；选中态保持选中色优先
+            var btn = s as BorderLabel;
+            if (btn == null) return;
+            string kind = btn.Tag as string;
+            if (kind != null && !_filterSelected.Contains(kind) && !_filterExcluded.Contains(kind))
+            {
+                btn.BackColor = Config.ListHv;
+                btn.Invalidate();
+            }
+        }
+
         private void FilterBtnMouseLeave(object s, EventArgs e)
         {
             // 长按已生效后移出按钮：不会再有 Click 到来，重置标志，避免吞掉下一次正常单击
             if (_filterHoldFired) _filterHoldFired = false;
             _fnStopFilterHold();
+            var btn = s as BorderLabel;
+            if (btn != null)
+            {
+                string kind = btn.Tag as string;
+                if (kind != null && !_filterSelected.Contains(kind) && !_filterExcluded.Contains(kind))
+                {
+                    btn.BackColor = Config.ListBg;
+                    btn.Invalidate();
+                }
+            }
         }
 
         private void _fnStopFilterHold()
@@ -7351,6 +10690,7 @@ namespace HoverExplorer
                 _filterExcluded.Add(kind);
                 _filterSelected.Remove(kind);   // 白名单与黑名单互斥，避免一个格式同时被选中又排除
             }
+            SaveCurrentFilter();
             UpdateFilterBtnAppearance();
             FilterRows(_searchBox != null ? _searchBox.Text : "");
         }
@@ -7367,6 +10707,7 @@ namespace HoverExplorer
                 _filterSelected.Add(kind);
                 _filterExcluded.Remove(kind);
             }
+            SaveCurrentFilter();
             UpdateFilterBtnAppearance();
             FilterRows(_searchBox != null ? _searchBox.Text : "");
         }
@@ -7385,6 +10726,8 @@ namespace HoverExplorer
             bool anyFilter = filtering || kindFiltering;
             int hidden = 0;
             int visY = 0;                 // 收拢游标：可见行紧贴上移，不留隐藏行空洞
+            int visBottom = 0;            // 可见行总高：必须用本循环算出的 vis，不能读 row.Visible
+            int visIndex = 0;             // 可见行连续序号：筛选/反选后序号重排（斑马纹亦随之交替）
             RowLabel firstVis = null;
             foreach (var row in _rows)
             {
@@ -7398,31 +10741,55 @@ namespace HoverExplorer
                     kindVis = false;
                 bool vis = nameVis && kindVis;
                 row.Visible = vis;
+                // 序号按可见行重算：悬停显示的 1 起序号与斑马纹都跟随筛选结果，清空筛选后自然复原
+                if (vis)
+                {
+                    row.RowIndex = visIndex++;
+                    Color zb = (row.RowIndex % 2 == 0) ? Config.ListBg : Config.ListZb;
+                    if (row.BackColor == row.OrigBg) row.BackColor = zb;   // 基础态：连底色一起换
+                    row.OrigBg = zb;                                      // 高亮/选中态：只换记忆底色，保留当前高亮
+                    if (!row.IsDisposed) row.Invalidate();
+                }
                 if (!vis) hidden++;
                 if (anyFilter)
                 {
-                    if (!row.OriginalTopSet) { row.OriginalTop = row.Top; row.OriginalTopSet = true; }   // 首次过滤记原位
+                    if (!row.OriginalTopSet) { row.OriginalLeft = row.Left; row.OriginalTop = row.Top; row.OriginalTopSet = true; }   // 首次过滤记原位
                     if (vis)
                     {
-                        row.Top = visY;
-                        visY += row.Height;
+                        if (_iconPreview)
+                        {
+                            // 图标模式按可见序号连续重排网格，不留隐藏瓦片的空洞
+                            int c = row.RowIndex % _tileCols;
+                            int rr = row.RowIndex / _tileCols;
+                            row.Location = new Point(c * (_tileW + _tileGap), rr * (_tileH + _tileGap));
+                            visBottom = Math.Max(visBottom, row.Top + row.Height);
+                        }
+                        else
+                        {
+                            row.Top = visY;
+                            visY += row.Height;
+                            visBottom = Math.Max(visBottom, visY);
+                        }
                         if (firstVis == null) firstVis = row;
                     }
                 }
-                else if (row.OriginalTopSet)
+                else
                 {
-                    row.Top = row.OriginalTop;   // 清空搜索：还原原位
-                    row.OriginalTopSet = false;
+                    if (row.OriginalTopSet)
+                    {
+                        row.Location = new Point(row.OriginalLeft, row.OriginalTop);   // 清空搜索：还原原位
+                        row.OriginalTopSet = false;
+                    }
+                    // 必须先还原位置再累计高度：否则内容高度还是筛选时的值，
+                    // 还原后的末尾几行会落在内容区外，看起来仍是筛选后的数量
+                    visBottom = Math.Max(visBottom, row.Top + row.Height);
                 }
             }
-            // 过滤后内容高度 = 可见行总高（滚动范围跟随，避免底部大片可滚空白）
+            // 过滤后内容高度 = 可见行总高（滚动范围跟随，避免底部大片可滚空白）。
+            // 不能读 row.Visible：父窗口尚未 Show() 时 getter 恒为 false（重新展开时筛选在 Show 之前恢复），
+            // 会把内容高度压成 24px，只剩一行可见。
             if (_listPanel != null)
-            {
-                int visBottom = 0;
-                foreach (var row in _rows)
-                    if (row.Visible) visBottom = Math.Max(visBottom, row.Bottom);
                 ((SlimScrollPanel)_listPanel).SetContentHeight(Math.Max(visBottom, 24));
-            }
             // 文件多时滚动停在原深度会看不到匹配行：滚到首个匹配行
             if (firstVis != null && _listPanel != null)
             {
@@ -7430,12 +10797,29 @@ namespace HoverExplorer
             }
             _fnSyncListScroll();
             Program.DebugLog("[filter] level=" + _level + " lang=" + I18n.Lang + " raw=\"" + raw + "\" placeholder=\"" + I18n.T("search") + "\" rows=" + _rows.Count + " hidden=" + hidden);
+            {
+                var sb = new System.Text.StringBuilder();
+                int n = 0;
+                foreach (var row in _rows)
+                {
+                    if (!row.Visible) continue;
+                    sb.Append(row.Name).Append(":top").Append(row.Top).Append("/h").Append(row.Height).Append(' ');
+                    if (++n >= 5) break;
+                }
+                int contentH = _listPanel != null ? ((SlimScrollPanel)_listPanel).ContentHeight : -1;
+                int off = _listPanel != null ? ((SlimScrollPanel)_listPanel).ContentScrollPos : -1;
+                int viewH = _listPanel != null ? _listPanel.Height : -1;
+                Program.DebugLog("[filter-dbg] visible=" + (_rows.Count - hidden) +
+                    " viewportH=" + viewH + " contentH=" + contentH + " offset=" + off +
+                    " first=[" + sb.ToString() + "]");
+            }
         }
 
         private void ClampPos(ref int x, ref int y)
         {
-            NativeMethods.POINT pt;
-            NativeMethods.GetCursorPos(out pt);
+            // 用窗口自身位置判定显示器，不能用光标：面板固定在 A 屏、鼠标移到 B 屏时，
+            // 自动刷新会走到这里，按光标夹取会把面板拽到 B 屏。首次打开时 x/y 来自锚点。
+            var pt = new NativeMethods.POINT { X = x + Width / 2, Y = y + Height / 2 };
             var hmon = NativeMethods.MonitorFromPoint(pt, 2);
             var mi = new NativeMethods.MONITORINFO { cbSize = Marshal.SizeOf(typeof(NativeMethods.MONITORINFO)) };
             NativeMethods.GetMonitorInfo(hmon, ref mi);
@@ -7454,6 +10838,13 @@ namespace HoverExplorer
             if (bandW <= 0) return 0;
             if (Config.RowSwapSides && Config.RowHideBandLine) return Math.Max(0, row.SplitX);
             return row.Width - bandW;
+        }
+
+        // 是否落在触发区：列表模式=右侧触发带；图标模式=设置面板"大图标触发位置"换算出的区域
+        private bool _fnInTriggerZone(RowLabel row, Point local)
+        {
+            if (_iconPreview) return row.TileTriggerRect().Contains(local);
+            return local.X >= _fnTriggerStartX(row);
         }
 
         private void OnRowEnter(RowLabel row)
@@ -7488,13 +10879,23 @@ namespace HoverExplorer
             // 移到新行），整行高亮会残留在上一行：进入新行时统一清掉其他行的高亮
             _fnClearRowHighlight(row);
             row.ShowIndex = true;
+            row.IndexHover = row.IndexSlotRect().Contains(row.PointToClient(Cursor.Position));
+            row.TileCheckHover = row.TileMode && row.TileCheckRect().Contains(row.PointToClient(Cursor.Position));
             row.Invalidate();
             row.BackColor = Config.ListHv;
             // 方案 A：按钮组底色与行悬停色融为一体，只在单键 hover 时出现淡圆角块。
             // 4 个按钮同尺寸、留 3px 间距；整组距行缘 6px，避开行的圆角。
             // 默认布局下整组进一步左移触发带宽度，保证按钮全部落在分隔线左侧
             _rowBtnRow = row;
-            _fnLayoutRowButtons(row);
+            if (_iconPreview)
+            {
+                // 图标瓦片不显示行内按钮组（用右键菜单/中键操作），避免遮挡缩略图
+                if (_rowDelBtn != null) _rowDelBtn.Visible = false;
+                if (_rowCopyBtn != null) _rowCopyBtn.Visible = false;
+                if (_rowPinBtn != null) _rowPinBtn.Visible = false;
+                if (_rowRenameBtn != null) _rowRenameBtn.Visible = false;
+            }
+            else _fnLayoutRowButtons(row);
             if (_rowDelBtn != null) _rowDelBtn.Tag = row.Full;
             if (_rowCopyBtn != null) _rowCopyBtn.Tag = row.Full;
             if (_rowRenameBtn != null && _rowEdit == null) _rowRenameBtn.Tag = row;
@@ -7504,7 +10905,7 @@ namespace HoverExplorer
             Program.DebugLog("[row] enter level=" + _level + " lang=" + I18n.Lang + " " + (row.IsDir ? "DIR " : "FILE ") + row.Name + " mouse=" + _ept.X + "," + _ept.Y + " previewFiles=" + Config.PreviewFiles + " canPreview=" + canPv);
             // 触发区：默认右侧触发带；名称靠右且隐藏触发线时扩展为整块右侧名称区
             // （鼠标落在文件名上即可预览）。带外进入后横移入区由 OnRowMove 补调度。
-            bool enterInBand = row.PointToClient(Cursor.Position).X >= _fnTriggerStartX(row);
+            bool enterInBand = _fnInTriggerZone(row, row.PointToClient(Cursor.Position));
             _wasInBand = enterInBand;
             // 悬停抑制：面板内部只吃 Alt 临时禁用——门控只拦第一级，一级面板已过闸，行悬停免键
             if (!enterInBand || Config.HoverSuppressedInside(!row.IsDir)) return;
@@ -7545,7 +10946,8 @@ namespace HoverExplorer
                 if (_rowPinBtn != null) _rowPinBtn.Visible = false;
                 if (_rowRenameBtn != null) _rowRenameBtn.Visible = false;
                 // 序号与按钮组同生共死：整组隐藏时序号一并消失（移到按钮组上则保留）
-                if (row.ShowIndex) { row.ShowIndex = false; row.Invalidate(); }
+                if (row.ShowIndex || row.IndexHover) { row.ShowIndex = false; row.IndexHover = false; row.Invalidate(); }
+                if (row.TileCheckHover) { row.TileCheckHover = false; row.Invalidate(); }   // 瓦片复选框随悬停消失（勾选态常驻）
                 _fnResetRowBtnHover();   // 按钮组隐藏后清掉指针悬停色块，避免下一个按钮残留高亮
             }
             // 光标仍在按钮列时保持整行悬停高亮（方案 A 按钮底色就是行悬停色，不能擦掉）
@@ -7584,6 +10986,7 @@ namespace HoverExplorer
         // 滚轮切换图片时高亮列表中当前预览的文件
         public void HighlightPath(string path)
         {
+            if (IsDisposed) return;   // 预览转独立窗后回调仍会进来：面板已关直接忽略
             if (_hlRow != null && _hlRow.Full != path) { ApplySel(_hlRow); _hlRow = null; }
             if (string.IsNullOrEmpty(path)) return;
             var row = _rows.FirstOrDefault(r => string.Equals(r.Full, path, StringComparison.OrdinalIgnoreCase));
@@ -7605,6 +11008,7 @@ namespace HoverExplorer
             row.Selected = !row.Selected;
             ApplySel(row);
             _lastClickIdx = RowIndex(row);
+            UpdateBatchTopBtn();
         }
 
         private void RangeSel(RowLabel row)
@@ -7619,11 +11023,209 @@ namespace HoverExplorer
                 ApplySel(_rows[i]);
             }
             _lastClickIdx = cur;
+            UpdateBatchTopBtn();
         }
 
         private void ClearSel()
         {
             foreach (var r in _rows) if (r.Selected) { r.Selected = false; ApplySel(r); }
+            UpdateBatchTopBtn();
+        }
+
+        // 进入/退出多选模式：切换所有行的复选框显示（勾选态即 Selected）
+        private void _fnSetMultiSel(bool on)
+        {
+            _multiSelMode = on;
+            foreach (var r in _rows)
+                if (!r.IsDisposed && r.ShowCheckBox != on) { r.ShowCheckBox = on; r.Invalidate(); }
+        }
+
+        // 行长按计时：按住左键不移动达 MidHoldDelayMs 后执行"列表行长按动作"配置的动作。
+        // 默认（动作=无）不再进入多选；行内统一处理所有长按动作并吞掉本次松开的单击，
+        // 不再走 MiddleHoldBinding 的吞消息通道（吞 WM_LBUTTONUP 会残留鼠标捕获，
+        // 导致后续在其他行长按失效），也不用吞消息后鼠标释放仍误触打开文件
+        private void CancelRowHold()
+        {
+            if (_rowHoldTimer != null) { _rowHoldTimer.Stop(); _rowHoldTimer.Dispose(); _rowHoldTimer = null; }
+            _rowHoldRow = null;
+        }
+
+        private void OnRowHoldTick(object sender, EventArgs e)
+        {
+            var row = _rowHoldRow;
+            CancelRowHold();
+            int act = Config.MidHoldListRowAction;
+            if (act <= 0) return;   // 未配置长按动作：松开后走普通单击
+            if (row == null || row.IsDisposed || _dragged || _splitDrag || _bandDrag || _rowEdit != null || SearchActive) return;
+            if ((NativeMethods.GetAsyncKeyState(0x01) & 0x8000) == 0) return;   // 左键已松开
+            var pt = row.PointToClient(Cursor.Position);
+            if (pt.X < 0 || pt.Y < 0 || pt.X >= row.Width || pt.Y >= row.Height) return;
+            _rowHoldFired = true;                     // OnRowUp 用此守卫消费本次松开，不再打开文件
+            MiddleHoldBinding.HoldSuppressed = true;  // 抑制同一次按住上 MiddleHoldBinding 的重复触发
+            if (act == 9)
+            {
+                // 进入多选模式并勾选该行；不吞 WM_LBUTTONUP（会残留捕获），由 OnRowUp 守卫消费抬起
+                _fnSetMultiSel(true);
+                if (!row.Selected) ToggleSel(row);
+                else row.Invalidate();
+            }
+            else
+            {
+                Program.RunMiddleAction(act, row.Full, new Action(delegate { BeginRowRename(row); }));
+            }
+        }
+
+        // 快捷动作"进入多选"(9)：在包含该路径的可见面板里进入多选模式并勾选对应行
+        internal static void EnterMultiSelAt(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            foreach (var p in Program.Panels)
+            {
+                if (p == null || p.IsDisposed || !p.Visible) continue;
+                if (p.EnterMultiSelRow(path)) return;
+            }
+        }
+
+        private bool EnterMultiSelRow(string path)
+        {
+            foreach (var r in _rows)
+            {
+                if (r == null || r.IsDisposed) continue;
+                if (string.Equals(r.Full, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    _fnSetMultiSel(true);
+                    if (!r.Selected) ToggleSel(r);
+                    else r.Invalidate();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 全选所有行（Ctrl+A 与顶栏"全选"按钮共用）
+        private void SelectAllRows()
+        {
+            foreach (var r in _rows) { r.Selected = true; ApplySel(r); }
+            _lastClickIdx = _rows.Count > 0 ? _rows.Count - 1 : (int?)null;
+            if (_rows.Count > 0) _fnSetMultiSel(true);
+            UpdateBatchTopBtn();
+        }
+
+        // 选中态表头切换：有选中项时隐藏排序按钮组，显示常用操作（删除/全选/取消选择/批量重命名）；
+        // 无选中项时反之。批量重命名仍需选中 ≥2 项才出现。
+        private void UpdateBatchTopBtn()
+        {
+            int n = 0;
+            foreach (var r in _rows) { if (r.Selected) n++; }
+            // 多选模式下取消最后一个勾选即自然退出，恢复普通单击打开行为
+            if (_multiSelMode && n == 0) _fnSetMultiSel(false);
+            bool hasSel = n > 0;
+            foreach (var c in _sortHeaderBtns)
+                if (!c.IsDisposed) c.Visible = !hasSel;
+            if (_tileNamesBtn != null && !_tileNamesBtn.IsDisposed)
+                _tileNamesBtn.Visible = !hasSel && _iconPreview;
+            if (_delTopBtn != null && !_delTopBtn.IsDisposed) _delTopBtn.Visible = hasSel;
+            if (_selAllTopBtn != null && !_selAllTopBtn.IsDisposed) _selAllTopBtn.Visible = hasSel && n < _rows.Count;
+            if (_cancelSelTopBtn != null && !_cancelSelTopBtn.IsDisposed) _cancelSelTopBtn.Visible = hasSel;
+            if (_setBgTopBtn != null && !_setBgTopBtn.IsDisposed) _setBgTopBtn.Visible = CanSetBgFromSelection();
+            if (_slideTopBtn != null && !_slideTopBtn.IsDisposed) _slideTopBtn.Visible = _fnCanSlideFromSelection();
+            if (_batchTopBtn != null && !_batchTopBtn.IsDisposed) _batchTopBtn.Visible = n >= 2;
+            if (_rangeTopBtn != null && !_rangeTopBtn.IsDisposed) _rangeTopBtn.Visible = HasSelectionGap();
+        }
+
+        // 仅当恰好选中一张存在的图片文件时，允许"设为列表背景"
+        private bool CanSetBgFromSelection()
+        {
+            var rows = SelRows();
+            if (rows.Count != 1) return false;
+            var r = rows[0];
+            if (r == null || r.IsDisposed || r.IsDir) return false;
+            string p = r.Full;
+            if (string.IsNullOrEmpty(p) || !File.Exists(p)) return false;
+            return ListBgPainter.ImgExts.Contains(Path.GetExtension(p).ToLowerInvariant());
+        }
+
+        // ---- 幻灯片浏览：选中集合里存在含图片的文件夹（支持多个）→ 顶栏显示入口 ----
+        private bool _fnCanSlideFromSelection()
+        {
+            foreach (var r in SelRows())
+            {
+                if (r == null || r.IsDisposed || !r.IsDir) continue;
+                if (Directory.Exists(r.Full) && _fnFolderHasImages(r.Full)) return true;
+            }
+            return false;
+        }
+
+        private static bool _fnFolderHasImages(string dir)
+        {
+            try
+            {
+                foreach (var f in new DirectoryInfo(dir).EnumerateFiles())
+                    if (Array.IndexOf(ListBgPainter.ImgExts, Path.GetExtension(f.Name).ToLowerInvariant()) >= 0) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        // 汇总所选文件夹里的全部图片（顶层，按名称排序；多文件夹依次拼接）
+        private List<string> _fnCollectSlidePics()
+        {
+            var list = new List<string>();
+            foreach (var r in SelRows())
+            {
+                if (r == null || r.IsDisposed || !r.IsDir || !Directory.Exists(r.Full)) continue;
+                try
+                {
+                    foreach (var f in new DirectoryInfo(r.Full).EnumerateFiles())
+                        if (Array.IndexOf(ListBgPainter.ImgExts, Path.GetExtension(f.Name).ToLowerInvariant()) >= 0)
+                            list.Add(f.FullName);
+                }
+                catch { }
+            }
+            list.Sort(StringComparer.OrdinalIgnoreCase);
+            return list;
+        }
+
+        // 已选行中存在"两个已选之间夹着未选行"的空洞 -> 显示区间选择按钮
+        private bool HasSelectionGap()
+        {
+            int first = -1, last = -1;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                if (_rows[i].Selected)
+                {
+                    if (first < 0) first = i;
+                    last = i;
+                }
+            }
+            if (first < 0 || last - first < 2) return false;
+            for (int i = first + 1; i < last; i++)
+                if (!_rows[i].Selected) return true;
+            return false;
+        }
+
+        // 把已选首尾之间所有行（含未选行）一并选中
+        private void SelectRangeFill()
+        {
+            int first = -1, last = -1;
+            for (int i = 0; i < _rows.Count; i++)
+            {
+                if (_rows[i].Selected)
+                {
+                    if (first < 0) first = i;
+                    last = i;
+                }
+            }
+            if (first < 0 || last <= first) return;
+            for (int i = first; i <= last; i++)
+            {
+                if (!_rows[i].Selected)
+                {
+                    _rows[i].Selected = true;
+                    ApplySel(_rows[i]);
+                }
+            }
+            UpdateBatchTopBtn();
         }
 
         private List<RowLabel> SelRows() { return _rows.Where(r => r.Selected).ToList(); }
@@ -7682,8 +11284,45 @@ namespace HoverExplorer
             if (Program.Panels.Any(p => !p.IsDisposed && p.Level > _level))
             {
                 Program.DebugLog("[panel-preview] suppressed (deeper panel open) level=" + _level + " " + row.Full);
+                // 从子文件夹行下移到文件行时：级联面板正在 150ms 关闭调度中，此刻它仍开着，
+                // 直接 return 会把文件预览丢弃；等它关了鼠标已停在该行、不会再触发一次
+                // OnRowEnter，预览就永远出不来（需重新移入）。这里延迟重试一次：面板关掉后
+                // 若鼠标仍在本行则补调度，若用户真下钻（面板仍开）则放弃。
+                _previewRetryPath = row.Full;
+                if (_previewRetryTimer != null) { _previewRetryTimer.Stop(); _previewRetryTimer.Dispose(); }
+                _previewRetryTimer = new Timer { Interval = 220 };   // 覆盖 150ms 级联关闭 + 余量
+                _previewRetryTimer.Tick += (s, e) =>
+                {
+                    _previewRetryTimer.Stop(); _previewRetryTimer.Dispose(); _previewRetryTimer = null;
+                    string retry = _previewRetryPath; _previewRetryPath = null;
+                    if (IsDisposed || retry == null) return;
+                    if (Program.Panels.Any(p => !p.IsDisposed && p.Level > _level)) return;   // 仍在下钻
+                    // 鼠标须仍停在该文件行上，避免补弹一个用户已离开的预览
+                    var rr = _rows.FirstOrDefault(r => r != null && !r.IsDisposed && r.Full == retry);
+                    if (rr == null || !rr.Visible) return;
+                    var cp = rr.PointToClient(Cursor.Position);
+                    if (cp.X < 0 || cp.X >= rr.Width || cp.Y < 0 || cp.Y >= rr.Height) return;
+                    Program.DebugLog("[panel-preview] retry after cascade close level=" + _level + " " + retry);
+                    SchedulePreview(rr, true);
+                };
+                _previewRetryTimer.Start();
                 return;
             }
+            if (_previewRetryTimer != null) { _previewRetryTimer.Stop(); _previewRetryTimer.Dispose(); _previewRetryTimer = null; _previewRetryPath = null; }
+            // 独立预览窗（钉住且所属列表已关闭）：悬停同一文件时接管回面板（保持原窗口与位置），
+            // 悬停其他文件时收掉未钉住的，钉住的保留——用户钉住就是要它留着
+            var orphan = FindOrphanByPath(row.Full);
+            if (orphan != null)
+            {
+                UnregisterOrphan(orphan);
+                _previewForm = orphan;
+                _previewPath = row.Full;
+                orphan.OnFileSwitched = p => HighlightPath(p);
+                if (orphan.MediaKind == "video") orphan.OnNavFile = d => NavigatePreviewOf(orphan, d);
+                Program.DebugLog("[panel-preview] adopt orphan level=" + _level + " " + row.Full);
+                return;
+            }
+            CloseUnpinnedOrphans();
             if (_previewForm != null && _previewPath == row.Full) { Program.DebugLog("[panel-preview] keep-existing level=" + _level + " " + row.Full); return; }
             Program.DebugLog("[panel-preview] schedule level=" + _level + " lang=" + I18n.Lang + " " + row.Full + " delay=" + Config.HoverDelayMs + " (hadTimer=" + (_previewTimer != null) + " hadForm=" + (_previewForm != null) + ")");
             CancelPreview();
@@ -7704,6 +11343,7 @@ namespace HoverExplorer
         {
             if (_previewTimer != null || _previewForm != null) Program.DebugLog("[panel-preview] cancel level=" + _level + " hadTimer=" + (_previewTimer != null) + " hadForm=" + (_previewForm != null));
             if (_previewTimer != null) { _previewTimer.Stop(); _previewTimer.Dispose(); _previewTimer = null; }
+            if (_previewRetryTimer != null) { _previewRetryTimer.Stop(); _previewRetryTimer.Dispose(); _previewRetryTimer = null; _previewRetryPath = null; }
             _previewPath = null;
             CancelPreviewClose();
             ClosePreviewForm();
@@ -7764,7 +11404,15 @@ namespace HoverExplorer
         private void ClosePreviewForm()
         {
             if (_previewForm == null) return;
-            if (_previewForm.Pinned) { Program.DebugLog("[panel-preview] CLOSE detach (pinned) level=" + _level); _previewForm = null; return; }
+            // 钉住的预览窗不关：脱离面板转独立窗（注册表），滚轮切换/定位按钮继续可用
+            if (_previewForm.Pinned)
+            {
+                var pinnedPf = _previewForm;
+                _previewForm = null;
+                RegisterOrphanPreview(pinnedPf);
+                Program.DebugLog("[panel-preview] CLOSE detach (pinned) level=" + _level);
+                return;
+            }
             Program.DebugLog("[panel-preview] CLOSE level=" + _level + " form was at " + _previewForm.Left + "," + _previewForm.Top + " " + _previewForm.Width + "x" + _previewForm.Height); try { _previewForm.Close(); _previewForm.Dispose(); } catch { } _previewForm = null;
         }
 
@@ -7779,53 +11427,124 @@ namespace HoverExplorer
         private void ShowPreviewCore(string full, RowLabel anchorRow, Rectangle? keepBounds)
         {
             Program.DebugLog("[panel-preview] 开始生成 level=" + _level + " lang=" + I18n.Lang + " " + full);
+            // 代序号：快速扫过多行时每行的生成任务都在跑，过期的 BeginInvoke 会逐一在 UI 线程上
+            // 执行"关旧窗+建新窗+Show"造成成串卡顿；只有最新一代允许落地，过期结果直接丢弃
+            int gen = ++_previewGen;
             Task.Run(() =>
             {
                 try
                 {
                     var result = PreviewProvider.Generate(full);
                     if (result == null) { Program.DebugLog("[panel-preview] generate returned null level=" + _level + " " + full); return; }
+                    // 音频会话（waveOutOpen+ffmpeg 启动 ~500ms）后台预构建，避免 UI 线程冻结半秒
+                    var preAudio = (result.Kind == PreviewResult.KindEnum.Media && !result.IsVideo)
+                        ? MediaPreview.TryBuildFastAudioPlayer(full, result.DisplayW, result.DisplayH)
+                        : null;
                     BeginInvoke((MethodInvoker)delegate()
                     {
-                        if (full != _previewPath) { Program.DebugLog("[panel-preview] show-stale level=" + _level + " full=" + full + " curPath=" + _previewPath + " (discarded)"); if (result.Image != null) result.Image.Dispose(); return; }
+                        if (gen != _previewGen) { Program.DebugLog("[panel-preview] show-stale-gen level=" + _level + " full=" + full + " gen=" + gen + " cur=" + _previewGen + " (discarded)"); if (result.Image != null) result.Image.Dispose(); MediaPreview.DisposeFastAudioPlayer(preAudio); return; }
+                        if (full != _previewPath) { Program.DebugLog("[panel-preview] show-stale level=" + _level + " full=" + full + " curPath=" + _previewPath + " (discarded)"); if (result.Image != null) result.Image.Dispose(); MediaPreview.DisposeFastAudioPlayer(preAudio); return; }
                         ClosePreviewForm();
-                        if (result.Kind == PreviewResult.KindEnum.Image)
+                        CloseUnpinnedOrphans();   // 新预览顶替未钉住的独立窗（钉住的保留）
+                        PreviewForm nf;
+                        if (preAudio != null)
                         {
-                            if (result.IsGif)
-                                _previewForm = new PreviewForm(result.Image, result.DisplayW, result.DisplayH);
-                            else
-                                _previewForm = new PreviewForm(result.Image);
-                        }
-                        else if (result.Kind == PreviewResult.KindEnum.Media)
-                        {
-                            var ctl = MediaPreview.MediaPlayer(full, result.IsVideo, result.DisplayW, result.DisplayH);
-                            _previewForm = new PreviewForm(ctl, ctl.Width, ctl.Height, result.IsVideo ? "video" : "audio");
-                        }
-                        else if (result.Kind == PreviewResult.KindEnum.SvgHtml)
-                        {
-                            var ctl = MediaPreview.SvgBrowserPanel(full);
-                            _previewForm = new PreviewForm(ctl, ctl.Width, ctl.Height, "svg");
+                            nf = new PreviewForm(preAudio, preAudio.Width, preAudio.Height, "audio");
                         }
                         else
                         {
-                            _previewForm = new PreviewForm(result.Text, result.Size);
+                            nf = BuildPreviewForm(result, full);
                         }
-                        if (keepBounds.HasValue) _previewForm.Bounds = keepBounds.Value;
+                        _previewForm = nf;
+                        if (keepBounds.HasValue) nf.Bounds = keepBounds.Value;
                         else PositionPreview(anchorRow);
-                        _previewForm.FilePath = full;
-                        ApplyHeader(_previewForm, full);
-                        _previewForm.OnFileSwitched = p => HighlightPath(p);
+                        nf.FilePath = full;
+                        ApplyHeader(nf, full);
+                        nf.OnFileSwitched = p => HighlightPath(p);
+                        if (nf.MediaKind == "video")
+                        {
+                            nf.OnNavFile = d => NavigatePreviewOf(nf, d);   // 以事件来源窗为锚
+                            nf.SetupVideoNavButtons();
+                        }
 
-                        _previewForm.Show();
-                        // 同上：面板内预览也要在 Show 后立即置顶
-                        NativeMethods.SetWindowPos(_previewForm.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                            NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+                        nf.Show();
+                        // 同上：面板内预览也要在 Show 后立即置顶（记住的置顶关闭态除外；音频预览始终置顶）
+                        if (Config.PanelTopMost || nf.MediaKind == "audio")
+                            NativeMethods.SetWindowPos(nf.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
                         NativeMethods.POINT _spt; NativeMethods.GetCursorPos(out _spt);
-                        Program.DebugLog("[panel-preview] SHOW level=" + _level + " " + full + " at " + _previewForm.Left + "," + _previewForm.Top + " size " + _previewForm.Width + "x" + _previewForm.Height + " mouse=" + _spt.X + "," + _spt.Y);
+                        Program.DebugLog("[panel-preview] SHOW level=" + _level + " " + full + " at " + nf.Left + "," + nf.Top + " size " + nf.Width + "x" + nf.Height + " mouse=" + _spt.X + "," + _spt.Y);
 
                     });
                 }
                 catch (Exception ex) { Program.DebugLog("[panel-preview] generate-exception level=" + _level + " " + full + " " + ex.Message); }
+            });
+        }
+
+        // 按预览结果构建预览窗（面板内预览与独立预览重建共用）
+        private static PreviewForm BuildPreviewForm(PreviewResult result, string full)
+        {
+            if (result.Kind == PreviewResult.KindEnum.Image)
+            {
+                return result.IsGif
+                    ? new PreviewForm(result.Image, result.DisplayW, result.DisplayH)
+                    : new PreviewForm(result.Image);
+            }
+            if (result.Kind == PreviewResult.KindEnum.Media)
+            {
+                var ctl = MediaPreview.MediaPlayer(full, result.IsVideo, result.DisplayW, result.DisplayH);
+                return new PreviewForm(ctl, ctl.Width, ctl.Height, result.IsVideo ? "video" : "audio");
+            }
+            if (result.Kind == PreviewResult.KindEnum.SvgHtml)
+            {
+                var ctl = MediaPreview.SvgBrowserPanel(full);
+                return new PreviewForm(ctl, ctl.Width, ctl.Height, "svg");
+            }
+            return new PreviewForm(result.Text, result.Size);
+        }
+
+        // 仅构建视频内容控件（面板自带控制条，可独立存活）——视频原地切换用，不建窗口
+        internal static Control BuildPreviewContent(PreviewResult result, string full)
+        {
+            return MediaPreview.MediaPlayer(full, result.IsVideo, result.DisplayW, result.DisplayH);
+        }
+
+        // 独立视频预览（列表已关闭）滚轮切换：原地重建。所属面板可能已 Dispose，
+        // 不能用 panel.BeginInvoke 编组——以旧预览窗为 UI 宿主（它在回调执行前一直存活）
+        private void NavigateOrphanPreview(PreviewForm pf, string next, Rectangle keep)
+        {
+            Task.Run(() =>
+            {
+                try
+                {
+                    var result = PreviewProvider.Generate(next);
+                    if (result == null) { Program.DebugLog("[panel-preview] orphan-generate null " + next); return; }
+                    pf.BeginInvoke((MethodInvoker)delegate()
+                    {
+                        // 已被重新打开的面板接管：放弃本次切换，保留面板管理的旧窗
+                        if (!IsRegisteredOrphan(pf)) return;
+                        UnregisterOrphan(pf);
+                        try { pf.Close(); pf.Dispose(); } catch { }
+                        PreviewForm nf;
+                        try { nf = BuildPreviewForm(result, next); }
+                        catch (Exception ex) { Program.DebugLog("[panel-preview] orphan-build-exception " + ex.Message); return; }
+                        nf.Bounds = keep;
+                        nf.FilePath = next;
+                        ApplyHeader(nf, next);
+                        if (nf.MediaKind == "video")
+                        {
+                            nf.OnNavFile = d => NavigatePreviewOf(nf, d);   // 以事件来源窗为锚
+                            nf.SetupVideoNavButtons();
+                        }
+                        nf.Show();
+                        if (Config.PanelTopMost)
+                            NativeMethods.SetWindowPos(nf.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+                        RegisterOrphanPreview(nf);
+                        Program.DebugLog("[panel-preview] orphan-SHOW " + next + " at " + nf.Left + "," + nf.Top);
+                    });
+                }
+                catch (Exception ex) { Program.DebugLog("[panel-preview] orphan-nav-exception " + ex.Message); }
             });
         }
 
@@ -8000,17 +11719,22 @@ namespace HoverExplorer
                     });
                 }
             }
-            AddHintButton(list, _copyBtn);
             AddHintButton(list, _editBtn);
+            AddHintButton(list, _copyBtn);
+            AddHintButton(list, _pinCardBtn);
             AddHintButton(list, _refreshBtn);
             AddHintButton(list, _pinBtn);
-            AddHintButton(list, _pinCardBtn);
             // 行悬停时浮出的复制 / 重命名 / 固定 / 删除按钮（仅当前可见的那个）
             AddHintButton(list, _rowCopyBtn);
             AddHintButton(list, _rowRenameBtn);
             AddHintButton(list, _rowPinBtn);
             AddHintButton(list, _rowDelBtn);
             foreach (var b in _sortBtns.Values) AddHintButton(list, b);
+            AddHintButton(list, _delTopBtn);
+            AddHintButton(list, _cancelSelTopBtn);
+            AddHintButton(list, _setBgTopBtn);
+            AddHintButton(list, _batchTopBtn);
+            AddHintButton(list, _rangeTopBtn);
             foreach (var b in _filterBtns) AddHintButton(list, b);
             if (_previewForm != null && !_previewForm.IsDisposed && _previewForm.Visible)
                 _previewForm.HintCollect(list, copyMode);
@@ -8049,10 +11773,110 @@ namespace HoverExplorer
                 ? (Form)_extPreviewForm : null;
         }
 
-        // ←/→ 切换同文件夹文件（键盘钩子路由入口）：图片走预览窗原地换图，其余按原窗位置重建
+        // 脱离面板仍存活的独立预览窗注册表（钉住的预览窗所属列表关闭后转入这里）。
+        // 可同时存在多个：滚轮切换始终作用于事件来源窗口（NavigatePreviewOf 以窗为锚）。
+        // 未钉住的预览窗不进注册表——随鼠标离开/列表关闭正常销毁
+        private static readonly List<PreviewForm> _orphanVideos = new List<PreviewForm>();
+
+        private static IEnumerable<PreviewForm> AliveOrphans()
+        {
+            _orphanVideos.RemoveAll(p => p == null || p.IsDisposed);
+            return _orphanVideos;
+        }
+
+        private static bool IsRegisteredOrphan(PreviewForm pf)
+        {
+            return pf != null && AliveOrphans().Contains(pf);
+        }
+
+        private static void RegisterOrphanPreview(PreviewForm pf)
+        {
+            if (pf == null || pf.IsDisposed || _orphanVideos.Contains(pf)) return;
+            _orphanVideos.Add(pf);
+            Program.DebugLog("[panel-preview] register-orphan " + pf.FilePath);
+        }
+
+        private static void UnregisterOrphan(PreviewForm pf)
+        {
+            if (pf != null) _orphanVideos.Remove(pf);
+        }
+
+        // 收掉未钉住的独立预览窗（新预览打开/悬停其他文件时调用）；钉住的保留——用户钉住就是要它留着
+        private static void CloseUnpinnedOrphans()
+        {
+            foreach (var pf in AliveOrphans().ToList())
+            {
+                if (pf.Pinned) continue;
+                Program.DebugLog("[panel-preview] orphan-close " + pf.FilePath);
+                try { pf.Close(); pf.Dispose(); } catch { }
+                _orphanVideos.Remove(pf);
+            }
+        }
+
+        private static PreviewForm FindOrphanByPath(string path)
+        {
+            return AliveOrphans().FirstOrDefault(p =>
+                !string.IsNullOrEmpty(p.FilePath) && string.Equals(p.FilePath, path, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 视频预览固定键：取当前正显示的视频预览窗（独立预览优先，其次外部悬停预览、面板内嵌预览）
+        internal static PreviewForm ActiveVideoPreviewForm()
+        {
+            var orphan = AliveOrphans().FirstOrDefault(p => p.Visible && p.MediaKind == "video");
+            if (orphan != null) return orphan;
+            var ext = _extPreviewForm;
+            if (ext != null && !ext.IsDisposed && ext.Visible && ext.MediaKind == "video") return ext;
+            foreach (var p in Program.Panels)
+            {
+                if (p == null || p.IsDisposed) continue;
+                var inner = p.InnerPreviewForm;
+                if (inner != null && inner.Visible && inner.MediaKind == "video") return inner;
+            }
+            return null;
+        }
+
+        internal static bool CloseActiveVideoPreview()
+        {
+            var orphan = AliveOrphans().FirstOrDefault(p => p.Visible && p.MediaKind == "video");
+            if (orphan != null)
+            {
+                _orphanVideos.Remove(orphan);
+                try { orphan.Close(); orphan.Dispose(); } catch { }
+                return true;
+            }
+            var ext = _extPreviewForm;
+            if (ext != null && !ext.IsDisposed && ext.Visible && ext.MediaKind == "video")
+            {
+                CloseExtPreviewForm(false);
+                return true;
+            }
+            foreach (var p in Program.Panels)
+            {
+                if (p == null || p.IsDisposed) continue;
+                var inner = p.InnerPreviewForm;
+                if (inner != null && inner.Visible && inner.MediaKind == "video")
+                {
+                    p.ClosePreviewIfAny();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // ←/→ 键盘钩子路由入口：作用于面板内嵌预览（无则取第一个独立视频预览窗）
         internal bool NavigatePreview(int dir)
         {
             var pf = _previewForm;
+            if (pf == null || pf.IsDisposed || string.IsNullOrEmpty(pf.FilePath))
+                pf = AliveOrphans().FirstOrDefault(p => p.MediaKind == "video");
+            return NavigatePreviewOf(pf, dir);
+        }
+
+        // 以指定预览窗为导航目标：滚轮/键盘切换始终作用于事件来源窗口——
+        // 多窗并存（如钉住的旧窗 + 悬停新开的新窗）互不抢占
+        // 图片原地换图，视频→视频原地换内容（窗口不重建），跨类型按原窗位置重建
+        internal bool NavigatePreviewOf(PreviewForm pf, int dir)
+        {
             if (pf == null || pf.IsDisposed || string.IsNullOrEmpty(pf.FilePath)) return false;
             if (pf.IsImagePreview) { pf.SwitchFile(dir); return true; }
             string cur = pf.FilePath;
@@ -8063,13 +11887,52 @@ namespace HoverExplorer
             int idx = files.FindIndex(f => string.Equals(f, cur, StringComparison.OrdinalIgnoreCase));
             if (idx < 0) idx = 0;
             int next = (idx + dir + files.Count) % files.Count;
-            var keep = new Rectangle(pf.Left, pf.Top, pf.Width, pf.Height);
-            ClosePreviewForm();
-            _previewPath = files[next];
-            ShowPreviewCore(files[next], null, keep);
-            SyncRowToPath(files[next]);   // 面板行跟随：高亮当前预览的文件并滚到可见
-            Program.DebugLog("[panel-preview] navigate " + dir + " -> " + files[next]);
+            string nextPath = files[next];
+            bool panelOwned = ReferenceEquals(_previewForm, pf);
+            if (pf.MediaKind == "video" && Config.VideoExts.Contains(Path.GetExtension(nextPath)))
+            {
+                pf.SwapVideoTo(nextPath);   // 视频→视频原地换内容：窗口保持不重建
+            }
+            else if (panelOwned)
+            {
+                var keep = new Rectangle(pf.Left, pf.Top, pf.Width, pf.Height);
+                ClosePreviewForm();
+                _previewPath = nextPath;
+                ShowPreviewCore(nextPath, null, keep);
+            }
+            else
+            {
+                // 独立窗/已脱离面板的旧窗：按原位置独立重建
+                if (!IsRegisteredOrphan(pf)) RegisterOrphanPreview(pf);
+                NavigateOrphanPreview(pf, nextPath, new Rectangle(pf.Left, pf.Top, pf.Width, pf.Height));
+            }
+            if (panelOwned && !IsDisposed) SyncRowToPath(nextPath);   // 面板行跟随：高亮当前预览的文件并滚到可见
+            Program.DebugLog("[panel-preview] navigate-of " + dir + " -> " + nextPath);
             return true;
+        }
+
+        // "定位"按钮：接管已有预览窗作为本面板的内嵌预览。面板的悬停面包含其内嵌预览窗
+        // （Program 判活用 PreviewContainsPoint），鼠标留在预览窗上列表不会被自动关闭；
+        // 滚轮切换也随之走面板内路径（视频原地换内容，不重建窗口）
+        public void AdoptPreviewForm(PreviewForm pf)
+        {
+            _previewForm = pf;
+            _previewPath = pf != null && !pf.IsDisposed ? pf.FilePath : null;
+            if (pf == null || pf.IsDisposed) return;
+            pf.OnFileSwitched = p => HighlightPath(p);
+            if (pf.MediaKind == "video") pf.OnNavFile = d => NavigatePreviewOf(pf, d);
+        }
+
+        // 把预览窗从所属面板/独立注册表上摘下来（不关闭窗体）：定位按钮打开新列表前保住预览窗
+        internal static void DetachPreview(PreviewForm pv)
+        {
+            if (pv == null || pv.IsDisposed) return;
+            foreach (var p in Program.Panels)
+            {
+                if (p == null || p.IsDisposed) continue;
+                if (ReferenceEquals(p.InnerPreviewForm, pv)) { p.StealPreviewForm(); return; }
+            }
+            if (IsRegisteredOrphan(pv)) UnregisterOrphan(pv);
         }
 
         // 面板行跟随预览切换：选中当前预览的文件所在行并滚入视口（滚动在 SetKbRow 里统一做）
@@ -8082,6 +11945,21 @@ namespace HoverExplorer
                 return;
             }
         }
+
+        // "定位"按钮：在已打开的列表里选中文件所在行并滚动到可见（文件超出 MaxItems 截断时静默）
+        // "定位"按钮：接管已有预览窗作为本面板的内嵌预览（面板悬停面包含预览窗，
+        // 鼠标留在预览窗上列表不会立即关闭）；不关闭窗体
+        internal void StealPreviewForm() { _previewForm = null; }
+
+        public void LocateFile(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            var row = _rows.FirstOrDefault(r => !r.IsDisposed && string.Equals(r.Full, path, StringComparison.OrdinalIgnoreCase));
+            if (row == null) return;
+            SetKbRow(row);
+        }
+
+        internal PreviewForm InnerPreviewForm { get { return _previewForm != null && !_previewForm.IsDisposed ? _previewForm : null; } }
 
         // 本面板是否有内嵌预览在显示
         internal bool HasInnerPreview()
@@ -8121,6 +11999,8 @@ namespace HoverExplorer
         private static int _extRetryCount;
         private static Rectangle _extPreviewRect;   // 源条目矩形：文件预览激活时在条目边缘画热区指示
         private static bool _extPreviewUseRect;     // true=按选中项矩形贴靠定位（空格 QuickLook），false=按鼠标定位（悬停/键盘切文件）
+        private static int _extPreviewFavBand;      // >0=独立收藏面板触发带宽度：高亮画在行右侧触发带
+        private static Rectangle _extPreviewFavTrigger; // 独立收藏面板触发区矩形（列表右带 / 图标内缩区），非空时按此画高亮
 
         public static void ScheduleFilePreview(string full, Point mouse, Rectangle sourceRect)
         {
@@ -8148,6 +12028,8 @@ namespace HoverExplorer
             if (_extPreviewTimer != null) { _extPreviewTimer.Stop(); _extPreviewTimer.Dispose(); _extPreviewTimer = null; }
             _extPreviewPath = null;
             _extPreviewUseRect = false;   // 复位定位模式：默认走鼠标（悬停/键盘切文件）
+            _extPreviewFavBand = 0;
+            _extPreviewFavTrigger = Rectangle.Empty;
             if (_extPreviewCloseTimer != null) { _extPreviewCloseTimer.Stop(); _extPreviewCloseTimer.Dispose(); _extPreviewCloseTimer = null; }
             if (_extPreviewForm != null && !_extPreviewForm.Pinned) { Program.DebugLog("[preview] cancel-existing-form"); CloseExtPreviewForm(false); }
         }
@@ -8260,6 +12142,18 @@ namespace HoverExplorer
                     : "LNK · " + FormatSize(size);
             }
             form.SetHeader(name, meta);
+            // 图片预览：底部常驻幻灯片控制条（⏮ ▶ ⏭ / 间隔 ms），未开轮播时 ▶ 按需从当前图构建列表
+            try
+            {
+                if (form.IsImagePreview)
+                {
+                    form.FilePath = full;
+                    form.EnsureSlideStateForFile(full);
+                    form.BuildSlideBar();
+                    form.UpdateSlideBar();
+                }
+            }
+            catch { }
         }
 
         // 空格预览/筛选架点击的立即预览入口：悬停流程由 Schedule 先登记 _extPreviewPath，
@@ -8275,19 +12169,36 @@ namespace HoverExplorer
         }
 
         // QuickLook 空格预览：按键盘选中项的矩形贴靠定位，鼠标坐标完全不参与
-        internal static void PreviewNow(string full, Rectangle sourceRect)
+        internal static void PreviewNow(string full, Rectangle sourceRect, int favBandW = 0)
         {
             if (string.IsNullOrEmpty(full)) return;
             CancelFilePreview();
             _extPreviewPath = full;
             _extPreviewRect = sourceRect;
             _extPreviewUseRect = true;
+            _extPreviewFavBand = favBandW;
+            _extPreviewFavTrigger = Rectangle.Empty;
+            LoadFilePreview(full, new Point(sourceRect.IsEmpty ? 0 : sourceRect.Left, sourceRect.IsEmpty ? 0 : sourceRect.Top));
+        }
+
+        // 独立收藏面板触发的文件预览：矩形贴靠定位，高亮画在实际触发区（列表右带 / 图标内缩区）
+        internal static void PreviewNow(string full, Rectangle sourceRect, Rectangle triggerRect, bool icon)
+        {
+            if (string.IsNullOrEmpty(full)) return;
+            CancelFilePreview();
+            _extPreviewPath = full;
+            _extPreviewRect = sourceRect;
+            _extPreviewUseRect = true;
+            _extPreviewFavBand = 0;
+            _extPreviewFavTrigger = triggerRect;
             LoadFilePreview(full, new Point(sourceRect.IsEmpty ? 0 : sourceRect.Left, sourceRect.IsEmpty ? 0 : sourceRect.Top));
         }
 
         internal static void LoadFilePreview(string full, Point mouse)
         {
             if (full == null || _extPreviewPath != full) return;
+            int favBand = _extPreviewFavBand;
+            Rectangle favTrigger = _extPreviewFavTrigger;
             Program.DebugLog("[preview] timer-fired, generate start " + full);
             var ctx = System.Threading.SynchronizationContext.Current;
             Task.Run(delegate
@@ -8296,11 +12207,25 @@ namespace HoverExplorer
                 {
                     var result = PreviewProvider.Generate(full);
                     if (result == null) return;
+                    // 音频会话（waveOutOpen+ffmpeg 启动 ~500ms）在后台线程预构建：
+                    // 放在 UI 线程的 Post 回调里会把全系统鼠标输入冻结半秒（轨迹卡顿）
+                    var preAudio = (result.Kind == PreviewResult.KindEnum.Media && !result.IsVideo)
+                        ? MediaPreview.TryBuildFastAudioPlayer(full, result.DisplayW, result.DisplayH)
+                        : null;
                     ctx.Post(delegate
                     {
-                        if (full != _extPreviewPath) { if (result.Image != null) result.Image.Dispose(); return; }
+                        if (full != _extPreviewPath)
+                        {
+                            if (result.Image != null) result.Image.Dispose();
+                            MediaPreview.DisposeFastAudioPlayer(preAudio);
+                            return;
+                        }
                         CloseExtPreviewForm(false);   // 替换为新预览，不复位触发闩锁
-                        if (result.Kind == PreviewResult.KindEnum.Media)
+                        if (preAudio != null)
+                        {
+                            _extPreviewForm = new PreviewForm(preAudio, preAudio.Width, preAudio.Height, "audio");
+                        }
+                        else if (result.Kind == PreviewResult.KindEnum.Media)
                         {
                             var ctl = MediaPreview.MediaPlayer(full, result.IsVideo, result.DisplayW, result.DisplayH);
                             _extPreviewForm = new PreviewForm(ctl, ctl.Width, ctl.Height, result.IsVideo ? "video" : "audio");
@@ -8324,13 +12249,21 @@ namespace HoverExplorer
                         PositionExtPreview(mouse);
                         _extPreviewForm.FilePath = full;
                         ApplyHeader(_extPreviewForm, full);
+                        if (_extPreviewForm.MediaKind == "video")
+                        {
+                            _extPreviewForm.OnNavFile = d => NavigateExtPreview(d);
+                            _extPreviewForm.SetupVideoNavButtons();
+                        }
 
                         _extPreviewForm.Show();
                         // 文件预览激活：高亮只画启用的触发带，与命中判定同源
-                        Program.ShowHighlight(_extPreviewRect, Program.IsIconTile(_extPreviewRect));
-                        // 刚创建的窗口最容易被刚激活的资源管理器压住，Show 后立即补一次置顶
-                        NativeMethods.SetWindowPos(_extPreviewForm.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                            NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+                        if (!favTrigger.IsEmpty) Program.ShowFavoritesTriggerHighlight(_extPreviewRect, favTrigger);
+                        else if (favBand > 0) Program.ShowFavoritesHighlight(_extPreviewRect, favBand);
+                        else Program.ShowHighlight(_extPreviewRect, Program.IsIconTile(_extPreviewRect));
+                        // 刚创建的窗口最容易被刚激活的资源管理器压住，Show 后立即补一次置顶（记住的置顶关闭态除外；音频预览始终置顶）
+                        if (Config.PanelTopMost || _extPreviewForm.MediaKind == "audio")
+                            NativeMethods.SetWindowPos(_extPreviewForm.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
                         Program.DebugLog("[preview] SHOW " + full + " at " + _extPreviewForm.Left + "," + _extPreviewForm.Top + " size " + _extPreviewForm.Width + "x" + _extPreviewForm.Height);
                     }, null);
                 }
@@ -8469,7 +12402,7 @@ namespace HoverExplorer
             if (e.Button == MouseButtons.Left)
             {
                 // 分栏线热区（±4px）：进入拖线模式（Capture 保跨行跟手），不进文件拖拽
-                if (Config.RowSwapSides && Math.Abs(e.X - _rowSideZone) <= 4)
+                if (!_iconPreview && Config.RowSwapSides && Math.Abs(e.X - _rowSideZone) <= 4)
                 {
                     _splitDrag = true;
                     _splitDragOff = e.X - _rowSideZone;
@@ -8479,7 +12412,7 @@ namespace HoverExplorer
                 // 右侧触发带分隔线热区（±4px）：拖动调整带宽。
                 // 默认布局下这条线始终可见，必须始终可拖；RowHideBandLine 只对互换布局生效，
                 // 否则旧配置里残留的 true 会让默认布局的线看得见却拖不动。
-                int bandW = RowLabel.TriggerBandW();
+                int bandW = _iconPreview ? 0 : RowLabel.TriggerBandW();
                 bool bandLine = bandW > 0 && (Config.RowSwapSides ? !Config.RowHideBandLine : row.Width - bandW > 8);
                 if (bandLine && Math.Abs(e.X - (row.Width - bandW)) <= 4)
                 {
@@ -8490,7 +12423,15 @@ namespace HoverExplorer
                 _dragStart = e.Location;
                 _dragRow = row;
                 _dragged = false;
+                // 长按进入多选模式（未移动超过阈值时由 OnRowHoldTick 触发）
+                if (_rowHoldTimer != null) { _rowHoldTimer.Stop(); _rowHoldTimer.Dispose(); }
+                _rowHoldFired = false;
+                _rowHoldRow = row;
+                _rowHoldTimer = new Timer { Interval = Math.Max(120, Config.MidHoldDelayMs - 40) };
+                _rowHoldTimer.Tick += OnRowHoldTick;
+                _rowHoldTimer.Start();
             }
+            else CancelRowHold();
         }
 
         private void OnRowMove(RowLabel row, MouseEventArgs e)
@@ -8529,7 +12470,11 @@ namespace HoverExplorer
             }
             if (e.Button == MouseButtons.Left && _dragRow != null && !_dragged)
             {
-                if (Math.Abs(e.X - _dragStart.X) > 3 || Math.Abs(e.Y - _dragStart.Y) > 3)
+                // 明显移动即取消长按（转为拖拽/普通点击）
+                if (_rowHoldTimer != null && (Math.Abs(e.X - _dragStart.X) > 4 || Math.Abs(e.Y - _dragStart.Y) > 4))
+                    CancelRowHold();
+                // 5px 启动阈值：轻微手抖不进入拖放，更不会生成副本
+                if (Math.Abs(e.X - _dragStart.X) > 5 || Math.Abs(e.Y - _dragStart.Y) > 5)
                 {
                     var sel = SelRows();
                     string[] paths;
@@ -8537,18 +12482,32 @@ namespace HoverExplorer
                     else paths = new string[] { row.Full };
                     _dragged = true;
                     _dragging = true;
-                    row.DoDragDrop(new DataObject(DataFormats.FileDrop, paths), DragDropEffects.Copy | DragDropEffects.Move);
-                    _dragging = false;
-                    _dragRow = null;
+                    ListDragActive = true;
+                    var data = new DataObject(DataFormats.FileDrop, paths);
+                    data.SetData(ListDragFormat, _path ?? "");
+                    try { row.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Move); }
+                    finally { ListDragActive = false; _dragging = false; _dragRow = null; }
                 }
             }
             // 右侧触发带：同一行内横移跨过分隔线时切换调度——仅跨线时动作（_wasInBand 守卫），
             // 避免带内微动每次 MouseMove 重复调度（子面板弹出后 _hoverTimer=null 又被重新触发→闪烁）
             if (e.Button == MouseButtons.None && _rowEdit == null && !SearchActive)
             {
+                // 指针移到行首序号位：显示复选框（替代行号）；移开恢复行号
+                if (!row.TileMode)
+                {
+                    bool ih = row.IndexSlotRect().Contains(e.Location);
+                    if (ih != row.IndexHover) { row.IndexHover = ih; row.Invalidate(); }
+                }
+                else
+                {
+                    // 图标瓦片：指针移到右下角复选框热区时显示（避开触发区）
+                    bool tch = row.TileCheckRect().Contains(e.Location);
+                    if (tch != row.TileCheckHover) { row.TileCheckHover = tch; row.Invalidate(); }
+                }
                 int bandW = RowLabel.TriggerBandW();
                 int bandX = row.Width - bandW;
-                bool inBand = e.X >= _fnTriggerStartX(row);
+                bool inBand = _fnInTriggerZone(row, e.Location);
                 if (inBand != _wasInBand)
                 {
                     _wasInBand = inBand;
@@ -8577,8 +12536,8 @@ namespace HoverExplorer
                     }
                 }
                 // 分隔线热区：↔ 光标提示可拖（隐藏触发线时该线不可见，不给拖动提示）
-                bool onSplit = Config.RowSwapSides && Math.Abs(e.X - _rowSideZone) <= 4;
-                bool onBand = bandW > 0 && (Config.RowSwapSides ? !Config.RowHideBandLine : bandX > 8)
+                bool onSplit = !_iconPreview && Config.RowSwapSides && Math.Abs(e.X - _rowSideZone) <= 4;
+                bool onBand = !_iconPreview && bandW > 0 && (Config.RowSwapSides ? !Config.RowHideBandLine : bandX > 8)
                     && Math.Abs(e.X - bandX) <= 4;
                 if (onSplit || onBand) row.Cursor = Cursors.SizeWE;
                 else if (row.Cursor == Cursors.SizeWE) row.Cursor = null;
@@ -8587,6 +12546,8 @@ namespace HoverExplorer
 
         private void OnRowUp(RowLabel row, MouseEventArgs e)
         {
+            CancelRowHold();
+            if (_rowHoldFired) { _rowHoldFired = false; return; }   // 长按已消费本次手势
             // 拖线结束：松开落点持久化（下次打开沿用），不开文件不进多选
             if (_splitDrag)
             {
@@ -8607,6 +12568,15 @@ namespace HoverExplorer
             if (e.Button != MouseButtons.Left) return;
             if ((Control.ModifierKeys & Keys.Control) == Keys.Control) { ToggleSel(row); return; }
             if ((Control.ModifierKeys & Keys.Shift) == Keys.Shift) { RangeSel(row); return; }
+            // 图标模式：点击瓦片右下角悬停复选框 = 勾选该瓦片（不打开）
+            if (row.TileMode && row.TileCheckRect().Contains(e.Location)) { ToggleSel(row); return; }
+            // 多选模式单击=切换勾选；非多选模式点行首复选框也直接切到多选并勾选该行
+            if (_multiSelMode || row.IndexSlotRect().Contains(e.Location))
+            {
+                if (!_multiSelMode) _fnSetMultiSel(true);
+                ToggleSel(row);
+                return;
+            }
             ClearSel();
             ActivateRow(row);
         }
@@ -8648,33 +12618,53 @@ namespace HoverExplorer
             string dstDir = row.Full;
             if (!Directory.Exists(dstDir)) return;
             var files = (string[])e.Data.GetData(DataFormats.FileDrop);
+            if (files == null) return;
             bool move = e.Effect == DragDropEffects.Move;
-            Program.DebugLog("[drop-row] effect=" + e.Effect + " keyState=" + e.KeyState + " move=" + move + " dstDir=" + dstDir + " files=" + (files == null ? "null" : string.Join(";", files)));
+            string srcDir = e.Data.GetDataPresent(ListDragFormat) ? e.Data.GetData(ListDragFormat) as string : null;
+            bool sameDir = !string.IsNullOrEmpty(srcDir) && string.Equals(srcDir, dstDir, StringComparison.OrdinalIgnoreCase);
+            Program.DebugLog("[drop-row] effect=" + e.Effect + " keyState=" + e.KeyState + " move=" + move + " sameDir=" + sameDir + " dstDir=" + dstDir + " files=" + string.Join(";", files));
+            var batch = new List<string>();
             foreach (var src in files)
             {
-                if (!string.IsNullOrEmpty(src) && (File.Exists(src) || Directory.Exists(src)) && src != dstDir)
+                if (!string.IsNullOrEmpty(src) && (File.Exists(src) || Directory.Exists(src))
+                    && !string.Equals(src, dstDir, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (move) DoMove(src, dstDir);
-                    else DoCopy(src, dstDir);
+                    if (move && sameDir) continue;   // 拖动到同目录本身不产生副本
+                    batch.Add(src);
                 }
             }
+            ShellCopyOrMove(batch.ToArray(), dstDir, move);
             ApplySel(row);
         }
 
-        private void DoCopy(string src, string dstDir)
+        // 走系统 Shell 通道执行复制/移动：系统进度对话框、冲突处理与撤销支持，
+        // 多文件一次调用，行为与资源管理器拖放一致（不再用自写 File.Copy/CopyDir）
+        private void ShellCopyOrMove(string[] paths, string dstDir, bool move)
         {
+            var valid = paths == null
+                ? new string[0]
+                : paths.Where(p => !string.IsNullOrEmpty(p) && (File.Exists(p) || Directory.Exists(p))).ToArray();
+            if (valid.Length == 0) return;
             Task.Run(() =>
             {
                 try
                 {
-                    string dst = UniqueDest(src, dstDir);
-                    if (dst == src) { Program.DebugLog("[copy-skip] same path " + src); return; }
-                    if (Directory.Exists(src)) CopyDir(src, dst);
-                    else File.Copy(src, dst);
-                    Program.DebugLog("[copy-ok] " + src + " -> " + dst);
-                    BeginInvoke((MethodInvoker)delegate() { OnMoveDone(); Program.RefreshPanelsShowing(null, dstDir); });
+                    var op = new NativeMethods.SHFILEOPSTRUCTW();
+                    op.hwnd = IntPtr.Zero;
+                    op.wFunc = move ? NativeMethods.FO_MOVE : NativeMethods.FO_COPY;
+                    // pFrom/pTo 均为 \0 分隔并以 \0 收尾（P/Invoke 再补一个 \0，构成双 \0 终止）
+                    op.pFrom = string.Join("\0", valid) + "\0";
+                    op.pTo = dstDir + "\0";
+                    op.fFlags = NativeMethods.FOF_ALLOWUNDO;  // 保留系统撤销；冲突由系统弹窗询问
+                    int ok = NativeMethods.SHFileOperationW(ref op);
+                    Program.DebugLog("[shell-" + (move ? "move" : "copy") + "] result=" + ok + " n=" + valid.Length + " -> " + dstDir);
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        OnMoveDone();
+                        Program.RefreshPanelsShowing(move ? Path.GetDirectoryName(valid[0]) : null, dstDir);
+                    });
                 }
-                catch (Exception ex) { Program.DebugLog("[copy-fail] " + src + " -> " + dstDir + " : " + ex.Message); }
+                catch (Exception ex) { Program.DebugLog("[shell-op-fail] " + ex.Message); }
             });
         }
 
@@ -8685,7 +12675,8 @@ namespace HoverExplorer
             foreach (var d in Directory.GetDirectories(src)) CopyDir(d, Path.Combine(dst, Path.GetFileName(d)));
         }
 
-        // 拖拽反馈光标：复制=箭头+加号，移动=纯箭头，禁止=箭头+红圈斜杠
+        // 拖拽反馈光标：复制=箭头+加号+“复制”，移动=箭头+“移动”，禁止=箭头+红圈斜杠；
+        // 具体显示哪一个由 GiveFeedback 中的 e.Effect 决定（与目标 DragOver 语义一致）
         private static Cursor _dropCopyCursor, _dropMoveCursor, _dropNoneCursor;
         private static Cursor DropCopyCursor { get { if (_dropCopyCursor == null) _dropCopyCursor = MakeDropCursor(true); return _dropCopyCursor; } }
         private static Cursor DropMoveCursor { get { if (_dropMoveCursor == null) _dropMoveCursor = MakeDropCursor(false); return _dropMoveCursor; } }
@@ -8693,7 +12684,8 @@ namespace HoverExplorer
 
         private static Cursor MakeDropCursor(bool copy)
         {
-            var bmp = new Bitmap(32, 32);
+            // 位图加宽到 72px：箭头仍在左上 32×32（热点 0,0），右侧留白绘制“移动/复制”文本标签
+            var bmp = new Bitmap(72, 32);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.Transparent);
@@ -8707,6 +12699,16 @@ namespace HoverExplorer
                         g.DrawLine(pen, 25, 22, 25, 28);
                         g.DrawLine(pen, 22, 25, 28, 25);
                     }
+                }
+                // 指针右侧文本标签：复制/移动，与资源管理器拖放提示一致
+                string label = copy ? "复制" : "移动";
+                using (var font = new Font("Microsoft YaHei", 9f, FontStyle.Bold))
+                {
+                    SizeF sz = g.MeasureString(label, font);
+                    int tx = 34, ty = (32 - (int)sz.Height) / 2;
+                    g.FillRectangle(Brushes.White, tx - 2, ty - 1, sz.Width + 4, sz.Height + 2);
+                    g.DrawRectangle(Pens.Black, tx - 2, ty - 1, sz.Width + 3, sz.Height + 1);
+                    g.DrawString(label, font, Brushes.Black, tx, ty);
                 }
             }
             IntPtr mask = bmp.GetHbitmap();
@@ -8742,23 +12744,6 @@ namespace HoverExplorer
             return new Cursor(hCur);
         }
 
-        private void DoMove(string src, string dstDir)
-        {
-            Task.Run(() =>
-            {
-                try
-                {
-                    string dst = UniqueDest(src, dstDir);
-                    if (dst == src) { Program.DebugLog("[move-skip] same path " + src); return; }
-                    if (Directory.Exists(src)) Directory.Move(src, dst);
-                    else File.Move(src, dst);
-                    Program.DebugLog("[move-ok] " + src + " -> " + dst);
-                    BeginInvoke((MethodInvoker)delegate() { OnMoveDone(); Program.RefreshPanelsShowing(Path.GetDirectoryName(src), dstDir); });
-                }
-                catch (Exception ex) { Program.DebugLog("[move-fail] " + src + " -> " + dstDir + " : " + ex.Message); }
-            });
-        }
-
         // 排序栏 "+"：在当前目录新建文件夹并进入行内改名；默认名冲突时自动加序号
         private void NewFolderHere()
         {
@@ -8785,9 +12770,8 @@ namespace HoverExplorer
 
         private void OnMoveDone()
         {
-            // 修复：多选拖放时每个文件"叮"一声——根因是这里对每次复制/移动完成都播一声系统提示音，
-            // 多选时 DoCopy/DoMove 按文件逐个回调本方法，故一声接一声。删除提示音，
-            // 仅保留刷新面板；拖放的复制/移动行为与指针反馈均不变。
+            // 多选拖放原先逐个文件回调本方法会"叮"一声接一声；现改为 ShellCopyOrMove 整批一次调用，
+            // 完成后仅回调一次。这里保留刷新面板，实际复制/移动由系统 Shell 通道负责。
             try { RefreshPanel(); } catch { }
         }
 
@@ -8809,10 +12793,19 @@ namespace HoverExplorer
 
         public void RefreshPanel()
         {
+            // 批量应用期间逐个 RenamePath 会回调本面板：抑制重建，等整批完成后统一刷新
+            if (_suppressPanelRefresh) return;
             if (!IsHandleCreated || _path == null) return;
-            // 删除/移动后重建列表：保持滚动位置（自管偏移量直接读写，无 AutoScroll 负值约定）
+            // 删除/移动后重建列表：保持滚动位置与当前多选（目录监视器刷新不能把选中态冲掉）
             int keepScroll = 0;
             if (_listPanel != null) keepScroll = ((SlimScrollPanel)_listPanel).ContentScrollPos;
+            List<string> keepSel = null;
+            if (_rows != null)
+            {
+                keepSel = _rows.Where(r => r.Selected && !string.IsNullOrEmpty(r.Full))
+                               .Select(r => r.Full).ToList();
+                if (keepSel.Count == 0) keepSel = null;
+            }
             BackColor = Config.ListBg;
             Win11.Apply(Handle, Config.IsDark, Config.Border);
             // 切配色/主题后窗口已存在，WinForms 不会自动重发 WM_NCPAINT，主动重算并重画
@@ -8820,6 +12813,14 @@ namespace HoverExplorer
             Win11.RefreshNc(Handle);
             int x = Location.X, y = Location.Y;
             ShowPanel(_path, x, y);
+            if (keepSel != null && _rows != null)
+            {
+                var set = new HashSet<string>(keepSel, StringComparer.OrdinalIgnoreCase);
+                foreach (var r in _rows)
+                    if (set.Contains(r.Full)) { r.Selected = true; ApplySel(r); }
+                if (_multiSelMode) _fnSetMultiSel(true);   // 多选模式的复选框随重建一并保留
+                UpdateBatchTopBtn();
+            }
             if (keepScroll > 0 && _listPanel != null)
             {
                 ((SlimScrollPanel)_listPanel).SetOffset(keepScroll);
@@ -9034,9 +13035,80 @@ namespace HoverExplorer
                 op.pFrom = string.Join("\0", paths) + "\0";
                 op.pTo = null;
                 op.fFlags = NativeMethods.FOF_ALLOWUNDO | NativeMethods.FOF_NOCONFIRMATION | NativeMethods.FOF_SILENT | NativeMethods.FOF_NOERRORUI;
-                return NativeMethods.SHFileOperationW(ref op) == 0;
+                int ok = NativeMethods.SHFileOperationW(ref op);
+                if (ok == 0)
+                {
+                    foreach (var p in paths)
+                        if (!string.IsNullOrEmpty(p) && !_deletedUndo.Contains(p, StringComparer.OrdinalIgnoreCase))
+                            _deletedUndo.Add(p);
+                    PushDeleteUndo(paths);
+                }
+                return ok == 0;
             }
             catch { return false; }
+        }
+
+        internal static void PushDeleteUndo(string[] paths)
+        {
+            var batch = paths.Where(p => !string.IsNullOrEmpty(p)).ToArray();
+            if (batch.Length > 0) _undoStack.Push(() => UndoDelete(batch));
+        }
+
+        // Ctrl+Z：从回收站还原指定批次删除的文件（按原路径匹配回收站项）
+        private static void UndoDelete(string[] paths)
+        {
+            bool restored = false;
+            foreach (string path in paths)
+            {
+                while (_deletedUndo.Remove(path)) { }
+                if (!RestoreFromRecycleBin(path)) Program.Log("[撤销删除失败] 回收站中找不到：" + path);
+                else { Program.DebugLog("[undo-delete] restored " + path); restored = true; }
+            }
+            if (restored)
+            {
+                Program.RefreshAllPanels();
+                var panel = Application.OpenForms.OfType<PopupForm>().FirstOrDefault();
+                if (panel != null) panel.ShowToast(I18n.T("undo_delete_ok"));
+            }
+        }
+
+        private static bool RestoreFromRecycleBin(string originalPath)
+        {
+            try
+            {
+                if (File.Exists(originalPath) || Directory.Exists(originalPath)) return true;
+                string dir = Path.GetDirectoryName(originalPath) ?? "";
+                string name = Path.GetFileName(originalPath);
+                if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(name) || !Directory.Exists(dir)) return false;
+
+                Type shellType = Type.GetTypeFromProgID("Shell.Application");
+                if (shellType == null) return false;
+                object shell = Activator.CreateInstance(shellType);
+                object bin = shellType.InvokeMember("NameSpace", BindingFlags.InvokeMethod, null, shell, new object[] { 10 });
+                object target = shellType.InvokeMember("NameSpace", BindingFlags.InvokeMethod, null, shell, new object[] { dir });
+                if (bin == null || target == null) return false;
+                Type binType = bin.GetType();
+                object items = binType.InvokeMember("Items", BindingFlags.InvokeMethod, null, bin, null);
+                if (items == null) return false;
+                int count = Convert.ToInt32(items.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, items, null));
+                for (int k = 0; k < count; k++)
+                {
+                    object item = items.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, items, new object[] { k });
+                    string itemName = Convert.ToString(item.GetType().InvokeMember("Name", BindingFlags.GetProperty, null, item, null));
+                    string itemDir = Convert.ToString(binType.InvokeMember("GetDetailsOf", BindingFlags.InvokeMethod, null, bin, new object[] { item, 1 }));
+                    if (string.Equals(itemName, name, StringComparison.OrdinalIgnoreCase) &&
+                        (string.Equals(itemDir, dir, StringComparison.OrdinalIgnoreCase) ||
+                         itemDir.EndsWith("\\" + dir, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        // InvokeVerb("restore") 在本机不生效，MoveHere 才是可靠的还原方式
+                        target.GetType().InvokeMember("MoveHere", BindingFlags.InvokeMethod, null, target,
+                            new object[] { item, name });
+                        return File.Exists(originalPath) || Directory.Exists(originalPath);
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         private void CopyText(string text) { try { Clipboard.SetText(text); } catch { } }
@@ -9111,7 +13183,7 @@ namespace HoverExplorer
             if (_pinned) return;
             CancelHover();
 
-            CancelPreview();
+            CancelPreview();   // 未固定的预览随列表关闭（含视频）；钉住的转独立窗继续存活
             if (IsHandleCreated) try { Close(); Dispose(); } catch { }
         }
 
@@ -9123,7 +13195,8 @@ namespace HoverExplorer
         {
             if (!IsHandleCreated || IsDisposed || !Visible) return false;
             var p = PointToClient(new Point(screenX, screenY));
-            return p.X >= 0 && p.X < ClientSize.Width && p.Y >= 0 && p.Y < _headH;
+            // 底边再收 2px：表头与列表的分界线、第一行上沿不参与换色
+            return p.X >= 0 && p.X < ClientSize.Width && p.Y >= 0 && p.Y < _headH - Dpi.S(2);
         }
 
         // ---- 拖拽滚轮 / 翻页键路由入口（由 Program 低级钩子按指针位置调用）----
@@ -9140,7 +13213,7 @@ namespace HoverExplorer
         private void _fnClearRowIndex()
         {
             foreach (var r in _rows)
-                if (!r.IsDisposed && r.ShowIndex) { r.ShowIndex = false; r.Invalidate(); }
+                if (!r.IsDisposed && (r.ShowIndex || r.IndexHover)) { r.ShowIndex = false; r.IndexHover = false; r.Invalidate(); }
         }
 
         // 行内操作按钮定位：默认布局下整组落在右侧触发带分隔线左侧；
@@ -9273,7 +13346,7 @@ namespace HoverExplorer
             _pinned = !_pinned;
             Program.DebugLog("[panel] TogglePinPopup level=" + _level + " path=" + _path + " pinned=" + _pinned);
             RefreshPinIcon();
-            if (_refreshBtn != null) _refreshBtn.Visible = _pinned;   // 刷新按钮只在固定面板出现
+            if (_refreshBtn != null) { _refreshBtn.Visible = _pinned; _fnLayoutRefreshBtn(); LayoutTitleCount(); }   // 刷新按钮只在固定面板出现；出现/消失后资源文字右界随之调整
             // 固定瞬间锁住当前尺寸，取消固定后回到内容自适应
             if (_pinned)
             {
@@ -9356,9 +13429,67 @@ namespace HoverExplorer
             catch { return false; }
         }
 
+        // 用户用置顶按钮明确退出 TopMost 的窗口：z 序看门狗不再补样式/不再提顶，
+        // 否则 NOTOPMOST 下一拍就被无条件补回，开关形同虚设
+        private static readonly HashSet<IntPtr> _topMostOptOut = new HashSet<IntPtr>();
+        internal static void SetTopMostOptOut(IntPtr h, bool optOut)
+        {
+            try { if (optOut) _topMostOptOut.Add(h); else _topMostOptOut.Remove(h); } catch { }
+        }
+        internal static bool IsTopMostOptOut(IntPtr h)
+        {
+            return h != IntPtr.Zero && _topMostOptOut.Contains(h);
+        }
+
+        // 非置顶窗口抬到普通窗口带最顶层：高于前台资源管理器，但不留在 TopMost band。
+        // 对未激活窗口单用 HWND_TOP 越不过前台窗口（Windows 把前台窗口锁在普通带顶部），
+        // 先临时 TOPMOST 再 NOTOPMOST 才能落到普通带最顶；点其他窗口激活时照常会被覆盖。
+        internal static void RaiseNormalBand(IntPtr h)
+        {
+            const uint flags = NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE;
+            NativeMethods.SetWindowPos(h, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0, flags);
+            NativeMethods.SetWindowPos(h, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+        }
+
         public static void EnsureWinTopmost(IntPtr h, string tag)
         {
             if (h == IntPtr.Zero) return;
+            if (_topMostOptOut.Contains(h))
+            {
+                // 用户已明确关闭置顶：不补 WS_EX_TOPMOST；若其他路径刚把窗口压回 TopMost band，主动摘掉
+                try
+                {
+                    if ((NativeMethods.GetWindowLongW(h, -20) & 0x8) != 0)
+                        NativeMethods.SetWindowPos(h, NativeMethods.HWND_NOTOPMOST, 0, 0, 0, 0,
+                            NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+                    // "非置顶"不等于"要被触发它的资源管理器压住"：资源管理器是前台窗口，
+                    // 刷新/激活后会升到未激活面板上方并永久盖住列表（实测 z 序确认）。
+                    // 光标仍在面板附近交互且确实被盖住时，抬到普通窗口带最顶（不留 TOPMOST 样式，
+                    // 点别的窗口激活时照常覆盖），节流避免与外部窗口互相翻转闪烁。
+                    NativeMethods.RECT rc;
+                    if (NativeMethods.GetWindowRect(h, out rc))
+                    {
+                        NativeMethods.POINT pt;
+                        NativeMethods.GetCursorPos(out pt);
+                        // 放宽 40px：面板弹出在光标右下偏移(PopupOffset=16)处，触发它的条目紧邻面板边缘
+                        bool inside = pt.X >= rc.Left - 40 && pt.X < rc.Right + 40
+                                   && pt.Y >= rc.Top - 40 && pt.Y < rc.Bottom + 40;
+                        if (inside && (DateTime.UtcNow - _lastRaiseTime).TotalMilliseconds >= 120
+                            && CoveredByHitTest(h))
+                        {
+                            _lastRaiseTime = DateTime.UtcNow;
+                            RaiseNormalBand(h);
+                            if ((DateTime.UtcNow - _lastRaiseLog).TotalMilliseconds > 300)
+                            {
+                                _lastRaiseLog = DateTime.UtcNow;
+                                Program.DebugLog("[z] raise-normal " + tag);
+                            }
+                        }
+                    }
+                }
+                catch { }
+                return;
+            }
             int exStyle = 0;
             try { exStyle = NativeMethods.GetWindowLongW(h, NativeMethods.GWL_EXSTYLE); }
             catch { }
@@ -9402,15 +13533,38 @@ namespace HoverExplorer
             }
         }
 
+        // 面板与预览共用记住的置顶状态：统一套用（样式位 + 看门狗豁免 + 按钮重绘）
+        internal void ApplyTopMostState(bool on)
+        {
+            PreviewForm.SetWsTopMost(this, on, delegate
+            {
+                if (_topBtn != null && !_topBtn.IsDisposed) _topBtn.Invalidate();
+            });
+            ApplyTopMostToPreview(_previewForm, on);
+            ApplyTopMostToPreview(_extPreviewForm, on);
+        }
+
+        private void ApplyTopMostToPreview(PreviewForm pv, bool on)
+        {
+            if (pv == null || pv.IsDisposed || !pv.IsHandleCreated) return;
+            // 音频预览始终置顶：全局开关与置顶按钮都影响不到它
+            PreviewForm.SetWsTopMost(pv, on || pv.MediaKind == "audio", delegate { pv.InvalidateTopBtn(); });
+        }
+
         public void EnsureTopmost()
         {
             if (!IsHandleCreated || !Visible) return;
             EnsureWinTopmost(Handle, "panel L" + _level + " " + _path);
             // 预览必须始终在面板之上：无条件提顶。预览每面板唯一，不与其他预览竞争，
             // 不会引入多面板叠加闪烁；条件提顶时面板重绘/子面板 Show 后预览会沉到面板下
+            // （用户置顶开关关闭的预览：主动摘掉 TOPMOST 样式，纠正其他路径的强制置顶）
             if (_previewForm != null && _previewForm.IsHandleCreated && _previewForm.Visible)
-                NativeMethods.SetWindowPos(_previewForm.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+            {
+                // 音频预览始终置顶：置顶关闭态对它不生效
+                bool optedOut = _topMostOptOut.Contains(_previewForm.Handle) && _previewForm.MediaKind != "audio";
+                NativeMethods.SetWindowPos(_previewForm.Handle, optedOut ? (IntPtr)(-2) : NativeMethods.HWND_TOPMOST,
+                    0, 0, 0, 0, NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+            }
         }
 
         // 级联层级色条：红橙黄绿青蓝紫循环，区分叠叠的面板
@@ -9418,6 +13572,1187 @@ namespace HoverExplorer
         // 用户两轮反馈不可接受；层级关系由子面板的错位排布自明）
         private static Color LevelBgColor(int level) { return Config.BG; }
 
+        #region 批量改名（F2 多选，底部内联改名条）
+
+        // 改条高度：会话级记忆；默认给文本编辑留 4 行左右
+        private int BatchBarH() { return _batchH > 0 ? _batchH : Dpi.S(262); }
+
+        // 自绘编辑器：文本模型 / 光标 / 选区 / 命中测试全部由本控件唯一持有。
+        // 隐藏 TextBox 只作为 IME 与键盘输入代理，不参与显示、不持有光标状态。
+        private static string SplitBatchName(string full, out string stem, out string ext)
+        {
+            string n = ShowName(full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            int i = n.LastIndexOf('.');
+            if (i > 0) { stem = n.Substring(0, i); ext = n.Substring(i); }
+            else { stem = n; ext = ""; }
+            return n;
+        }
+
+        private string BatchText(string tag)
+        {
+            var c = _batchInputs.FirstOrDefault(x => string.Equals(x.Tag as string, tag, StringComparison.Ordinal)) as TextBox;
+            return c == null ? "" : c.Text;
+        }
+
+        private bool BatchCheck(string tag)
+        {
+            var c = _batchInputs.FirstOrDefault(x => string.Equals(x.Tag as string, tag, StringComparison.Ordinal)) as CheckBox;
+            return c != null && c.Checked;
+        }
+
+        private int BatchInt(string tag, int fallback, int min, int max)
+        {
+            int v;
+            if (!int.TryParse(BatchText(tag), out v)) return fallback;
+            return Math.Max(min, Math.Min(max, v));
+        }
+
+        private static string BatchPad(int n, int digits)
+        {
+            return n.ToString("D" + Math.Max(1, Math.Min(9, digits)));
+        }
+
+        private void F2Rename()
+        {
+            if (_rowEdit != null || _batchBar != null) return;   // 批量模式已开或正行内改名
+            var rows = SelRows();
+            if (rows.Count == 1) { BeginRowRename(rows[0]); return; }
+            if (rows.Count == 0)
+            {
+                var only = _kbRow ?? _hlRow;
+                if (only != null) BeginRowRename(only);
+                return;
+            }
+            OpenBatchRename(rows);
+        }
+
+        // 圆角输入框：外层 Panel 自绘圆角描边，内嵌无边框 TextBox（描边色 ListBd，
+        // 聚焦时用强调色）
+        private TextBox BatchInput(Control parent, string text, string tag, int x, int y, int w, int h)
+        {
+            var wrap = new Panel
+            {
+                Location = new Point(x, y),
+                Size = new Size(w, h),
+                BackColor = Config.ListBg,
+                Tag = "noTint",
+            };
+            wrap.Paint += (s, e) =>
+            {
+                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                var focused = FindFocusedInput() == wrap;
+                using (var pen = new Pen(focused ? Config.ListAc : Config.ListBd, 1))
+                using (var p = new System.Drawing.Drawing2D.GraphicsPath())
+                {
+                    int r = 4, ww = wrap.Width - 1, hh = wrap.Height - 1;
+                    if (ww >= r * 2 && hh >= r * 2)
+                    {
+                        p.AddArc(0, 0, r * 2, r * 2, 180, 90);
+                        p.AddArc(ww - r * 2, 0, r * 2, r * 2, 270, 90);
+                        p.AddArc(ww - r * 2, hh - r * 2, r * 2, r * 2, 0, 90);
+                        p.AddArc(0, hh - r * 2, r * 2, r * 2, 90, 90);
+                        p.CloseFigure();
+                    }
+                    else p.AddRectangle(new Rectangle(0, 0, ww, hh));
+                    e.Graphics.DrawPath(pen, p);
+                }
+            };
+            parent.Controls.Add(wrap);
+            var font = Config.ListItemFont();
+            int tbH = TextRenderer.MeasureText("Ag国", font).Height;
+            var t = new TextBox
+            {
+                Text = text,
+                Tag = tag,
+                Location = new Point(Dpi.S(5), (h - tbH) / 2),
+                Size = new Size(w - Dpi.S(10), tbH),
+                Font = font,
+                BackColor = Config.ListBg,
+                ForeColor = Config.ListFg,
+                BorderStyle = BorderStyle.None,
+            };
+            // 聚焦/失焦 → 外框描边变色
+            t.GotFocus += (s, e) => { wrap.Invalidate(); };
+            t.LostFocus += (s, e) => { wrap.Invalidate(); };
+            t.TextChanged += Batch_Changed;
+            t.KeyDown += Batch_KeyDown;
+            // 数值框：滚轮上下增减（Shift+滚轮 ×10），并同步刷新预览
+            string numTag = tag;
+            if (numTag == "start" || numTag == "s2")
+                t.MouseWheel += (s, e) => BatchWheel(t, e, -9999, 9999);
+            else if (numTag == "step")
+                t.MouseWheel += (s, e) => BatchWheel(t, e, -999, 999);
+            else if (numTag == "digits" || numTag == "d2")
+                t.MouseWheel += (s, e) => BatchWheel(t, e, 1, 9);
+            else if (numTag == "cutl" || numTag == "cutr")
+                t.MouseWheel += (s, e) => BatchWheel(t, e, 0, 999);
+            wrap.Controls.Add(t);
+            _batchInputs.Add(t);
+            return t;
+        }
+
+        // 当前聚焦的输入框外层（描边高亮判定）：遍历改条内嵌 TextBox 找含焦控件向上找 wrap
+        private Control FindFocusedInput()
+        {
+            if (_batchInputs == null) return null;
+            foreach (var c in _batchInputs)
+            {
+                var t = c as TextBox;
+                if (t != null && t.Focused && t.Parent != null) return t.Parent;
+            }
+            return null;
+        }
+
+        private static void BatchWheel(TextBox box, MouseEventArgs e, int min, int max)
+        {
+            int v;
+            if (!int.TryParse(box.Text, out v)) v = min;
+            int step = (e.Delta > 0 ? 1 : -1) * ((Control.ModifierKeys & Keys.Shift) == Keys.Shift ? 10 : 1);
+            box.Text = Math.Max(min, Math.Min(max, v + step)).ToString();
+            box.SelectionStart = box.Text.Length;
+        }
+
+        private CheckBox BatchCheck(string text, string tag, bool on, int x, int y, int w)
+        {
+            var c = new CheckBox
+            {
+                Text = text,
+                Tag = tag,
+                Checked = on,
+                Location = new Point(x, y),
+                Size = new Size(w, Dpi.S(20)),
+                Font = Config.ListHeaderFont(),
+                ForeColor = Config.ListFg,
+                BackColor = Config.ListBg,
+            };
+            c.CheckedChanged += Batch_Changed;
+            _batchInputs.Add(c);
+            return c;
+        }
+
+        private Label BatchLabel(string text, int x, int y, int w)
+        {
+            return new Label
+            {
+                Text = text,
+                Location = new Point(x, y),
+                Size = new Size(w, Dpi.S(20)),
+                Font = Config.ListHeaderFont(),
+                ForeColor = Config.ListMu,
+                BackColor = Config.ListBg,
+                TextAlign = ContentAlignment.MiddleLeft,
+            };
+        }
+
+        // 批量改名条按钮：复用 BorderLabel 的圆角描边绘制；悬停描边强调；
+        // Primary（应用）实底强调，OkEnabled=false 时降灰且不可点
+        private sealed class BatchBtn : BorderLabel
+        {
+            public bool Primary;
+            public bool OkEnabled = true;
+            private bool _hover;
+
+            public BatchBtn()
+            {
+                Font = Config.ListHeaderFont();
+                TextAlign = ContentAlignment.MiddleCenter;
+                Cursor = Cursors.Hand;
+                Tag = "noTint";
+            }
+
+            public void SetOk(bool on)
+            {
+                if (OkEnabled == on) return;
+                OkEnabled = on;
+                Look();
+            }
+
+            protected override void OnMouseEnter(EventArgs e) { _hover = true; Look(); base.OnMouseEnter(e); }
+            protected override void OnMouseLeave(EventArgs e) { _hover = false; Look(); base.OnMouseLeave(e); }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                e.Graphics.Clear(Parent != null ? Parent.BackColor : Config.ListBg);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                int w = Width - 1, h = Height - 1;
+                int r = Math.Max(3, Math.Min(6, h / 2));
+                using (var path = new GraphicsPath())
+                {
+                    if (r > 0 && w >= r * 2 && h >= r * 2)
+                    {
+                        path.AddArc(0, 0, r * 2, r * 2, 180, 90);
+                        path.AddArc(w - r * 2, 0, r * 2, r * 2, 270, 90);
+                        path.AddArc(w - r * 2, h - r * 2, r * 2, r * 2, 0, 90);
+                        path.AddArc(0, h - r * 2, r * 2, r * 2, 90, 90);
+                        path.CloseFigure();
+                    }
+                    else path.AddRectangle(new Rectangle(0, 0, w, h));
+
+                    using (var bg = new SolidBrush(BackColor)) e.Graphics.FillPath(bg, path);
+                    TextPaint.Begin(e.Graphics);
+                    using (var fg = new SolidBrush(ForeColor))
+                    {
+                        var box = new RectangleF(0, 0, Width, Height);
+                        if (TextAlign == ContentAlignment.MiddleCenter || TextAlign == ContentAlignment.TopCenter ||
+                            TextAlign == ContentAlignment.BottomCenter)
+                            TextPaint.DrawCentered(e.Graphics, Text, Font, fg, box);
+                        else
+                            TextPaint.DrawLeft(e.Graphics, Text, Font, fg, box);
+                    }
+                    using (var pen = new Pen(BorderColor, 1)) e.Graphics.DrawPath(pen, path);
+                }
+            }
+
+            protected override void OnClick(EventArgs e)
+            {
+                if (Primary && !OkEnabled) return;   // 应用按钮禁用
+                base.OnClick(e);
+            }
+
+            // 悬停 / 可用状态 → 颜色（BorderLabel.OnPaint 读这些属性画圆角底与描边）
+            internal void Look()
+            {
+                if (Primary)
+                {
+                    bool on = OkEnabled;
+                    BackColor = on ? (_hover ? Config.ListAc : Config.ListSel) : Config.ListBd;
+                    ForeColor = on ? Config.ListSelFg : Config.ListMu;
+                    BorderColor = on ? Config.ListSel : Config.ListBd;
+                }
+                else
+                {
+                    var ac = Config.ListAc; var bg = Config.ListBg;
+                    BackColor = _hover
+                        ? Color.FromArgb((ac.R * 12 + bg.R * 88) / 100, (ac.G * 12 + bg.G * 88) / 100, (ac.B * 12 + bg.B * 88) / 100)
+                        : Config.ListBg;
+                    ForeColor = Config.ListFg;
+                    BorderColor = _hover ? Config.ListAc : Config.ListBd;
+                }
+                Invalidate();
+            }
+        }
+
+        private Control BatchButton(string text, int x, int y, int w, int h, EventHandler click, bool on)
+        {
+            var b = new BatchBtn
+            {
+                Text = text,
+                Location = new Point(x, y),
+                Size = new Size(w, h),
+            };
+            b.Primary = on;
+            b.Look();   // 初始配色（PopupForm 可访问嵌套类私有成员）
+            if (click != null) b.Click += click;
+            return b;
+        }
+
+        // 构建批量重命名改条，加进 parent 容器（PreviewForm._scrollPanel 或 PopupForm.Controls）
+        // 改条尺寸自动铺满 parent.ClientSize
+        private void BuildBatchBar(Control parent)
+        {
+            _batchInputs.Clear();
+            _batchCancel = null;
+            _batchOk = null;
+            _batchStatus = null;
+            var bar = new Panel
+            {
+                Location = Point.Empty,
+                Size = parent.ClientSize,
+                BackColor = Config.ListBg,
+                Tag = "noTint",
+            };
+            _batchBar = bar;
+            int w = bar.Width;
+            int ih = Dpi.S(24);   // 圆角输入框外框高
+            int y = Dpi.S(2);
+
+            _batchTabFindCtl.Clear();
+            _batchTabAffixCtl.Clear();
+            _batchTabPatternCtl.Clear();
+
+            // ── 三段式功能 Tab（与原型一致）──
+            int tabH = Dpi.S(24);
+            int resetW = Math.Max(Dpi.S(52), BatchMeasure("↺ " + I18n.T("batch_reset"), 12));
+            int tabW = (w - Dpi.S(8) - Dpi.S(6) - resetW - Dpi.S(4)) / 3;
+            _batchTabFindBtn = (BatchBtn)BatchButton(I18n.T("batch_tab_find"), Dpi.S(4), y, tabW, tabH, delegate { SetBatchTab(0); }, false);
+            _batchTabAffixBtn = (BatchBtn)BatchButton(I18n.T("batch_tab_affix"), Dpi.S(4) + tabW + Dpi.S(3), y, tabW, tabH, delegate { SetBatchTab(1); }, false);
+            _batchTabPatternBtn = (BatchBtn)BatchButton(I18n.T("batch_tab_tpl"), Dpi.S(4) + (tabW + Dpi.S(3)) * 2, y, tabW, tabH, delegate { SetBatchTab(2); }, false);
+            _batchTabFindBtn.Name = "batchTabFind";
+            _batchTabAffixBtn.Name = "batchTabAffix";
+            _batchTabPatternBtn.Name = "batchTabPattern";
+            bar.Controls.Add(_batchTabFindBtn);
+            bar.Controls.Add(_batchTabAffixBtn);
+            bar.Controls.Add(_batchTabPatternBtn);
+            // 还原按钮（所有 tab 都可见）
+            int resetX = Dpi.S(4) + (tabW + Dpi.S(3)) * 3 + Dpi.S(4);
+            _batchResetBtn = (BatchBtn)BatchButton("↺ " + I18n.T("batch_reset"), resetX, y, resetW, tabH, delegate {
+                _batchResetting = true;
+                try
+                {
+                    _bPrefix = _bSuffix = _bFind = _bRepl = "";
+                    _bTpl = "{name}";   // 与初次打开一致：还原后名称编辑器回到原名
+                    _bCutL = _bCutR = 0; _bStart = _bStep = 1; _bDigits = 3;
+                    _bRe = _bCs = false;
+                    BatchSetText("tpl", _bTpl);
+                    BatchSetText("find", ""); BatchSetText("repl", "");
+                    BatchSetText("prefix", ""); BatchSetText("suffix", "");
+                    BatchSetText("cutl", "0"); BatchSetText("cutr", "0");
+                    BatchSetText("start", "1"); BatchSetText("digits", "3"); BatchSetText("step", "1");
+                    BatchSetCheck("re", false); BatchSetCheck("cs", false);
+                }
+                finally { _batchResetting = false; }
+                _batchBaseLines = _batchOrigStems != null ? _batchOrigStems.ToArray() : null;
+                SetBatchEditorLinesQuiet(BatchInitialLines());
+                UpdateBatchOrig();
+                ComputeBatchPreview();
+                _batchBar.Invalidate();
+            }, false);
+            _batchResetBtn.Name = "batchReset";
+            bar.Controls.Add(_batchResetBtn);
+            y += tabH + Dpi.S(3);
+            int contentY = y;
+
+            // ── Tab 0：查找替换（单行横排）──
+            int fy = contentY;
+            int margin = Dpi.S(4);
+            int hgap = Dpi.S(4);
+            // find 框 + → + repl 框 占左边主要空间，右侧放 checkbox
+            // 2*输入框 + 箭头 + 两个 checkbox + 4 个间隙必须正好落在窗口宽度内
+            int arrowW = Dpi.S(16);
+            int ckW = Math.Max(Dpi.S(52), BatchMeasure(I18n.T("batch_regex"), 18));
+            int csW = Math.Max(Dpi.S(72), BatchMeasure(I18n.T("batch_case"), 18));
+            int findW = Math.Max(Dpi.S(80), (w - margin * 2 - hgap * 4 - arrowW - ckW - csW) / 2);
+            var findBox = BatchInput(bar, _bFind, "find", margin, fy, findW, ih);
+            var findArrow = BatchLabel("→", margin + findW + hgap, fy + 2, arrowW);
+            findArrow.Tag = "findArrow";
+            findArrow.Name = "findArrow";
+            bar.Controls.Add(findArrow);
+            var replBox = BatchInput(bar, _bRepl, "repl", margin + findW + hgap + arrowW + hgap, fy, findW, ih);
+            findBox.Parent.Name = "findWrap";
+            replBox.Parent.Name = "replWrap";
+            int ckX = margin + findW + hgap + arrowW + hgap + findW + hgap;
+            var re = BatchCheck(I18n.T("batch_regex"), "re", _bRe, ckX, fy + 2, ckW);
+            var cs = BatchCheck(I18n.T("batch_case"), "cs", _bCs, ckX + ckW + hgap, fy + 2, csW);
+            re.Name = "re";
+            cs.Name = "cs";
+            bar.Controls.Add(re); bar.Controls.Add(cs);
+            _batchTabFindCtl.Add(findBox.Parent); _batchTabFindCtl.Add(findArrow);
+            _batchTabFindCtl.Add(replBox.Parent); _batchTabFindCtl.Add(re); _batchTabFindCtl.Add(cs);
+            fy += ih + hgap;
+
+            // ── Tab 1：前后缀 / 删字（单行横排，label 纵向居中）──
+            int ay = contentY;
+            int preW = BatchMeasure(I18n.T("batch_lbl_prefix"), 10);
+            int sufW = BatchMeasure(I18n.T("batch_lbl_suffix"), 10);
+            int cutLW = BatchMeasure(I18n.T("batch_lbl_cut_start"), 10);
+            int cutRW = BatchMeasure(I18n.T("batch_lbl_cut_end"), 10);
+            int numInputW = Dpi.S(44);
+            int pairGap = Dpi.S(10);
+            // 2*文本输入框 + 4*标签 + 4*hgap + 3*pairGap + 2*数字框 + 两边距 = 窗口宽
+            int txtInputW = Math.Max(Dpi.S(55),
+                (w - margin * 2 - preW - sufW - cutLW - cutRW - numInputW * 2 - hgap * 4 - pairGap * 3) / 2);
+            // label 纵向居中（BatchLabel 高 20，ih=24）
+            int labelY = ay + (ih - Dpi.S(20)) / 2;
+            int x = margin;
+            // 前缀
+            var lPre = BatchLabel(I18n.T("batch_lbl_prefix"), x, labelY, preW);
+            x += preW + hgap;
+            var iPre = BatchInput(bar, _bPrefix, "prefix", x, ay, txtInputW, ih);
+            x += txtInputW + pairGap;
+            // 后缀
+            var lSuf = BatchLabel(I18n.T("batch_lbl_suffix"), x, labelY, sufW);
+            x += sufW + hgap;
+            var iSuf = BatchInput(bar, _bSuffix, "suffix", x, ay, txtInputW, ih);
+            x += txtInputW + pairGap;
+            // 删开头
+            var lCutL = BatchLabel(I18n.T("batch_lbl_cut_start"), x, labelY, cutLW);
+            x += cutLW + hgap;
+            var iCutL = BatchInput(bar, _bCutL.ToString(), "cutl", x, ay, numInputW, ih);
+            x += numInputW + pairGap;
+            // 删结尾
+            var lCutR = BatchLabel(I18n.T("batch_lbl_cut_end"), x, labelY, cutRW);
+            x += cutRW + hgap;
+            var iCutR = BatchInput(bar, _bCutR.ToString(), "cutr", x, ay, numInputW, ih);
+            lPre.TextAlign = lSuf.TextAlign = lCutL.TextAlign = lCutR.TextAlign = ContentAlignment.MiddleCenter;
+            lPre.Name = "lblPre"; iPre.Parent.Name = "inPre";
+            lSuf.Name = "lblSuf"; iSuf.Parent.Name = "inSuf";
+            lCutL.Name = "lblCutL"; iCutL.Parent.Name = "inCutL";
+            lCutR.Name = "lblCutR"; iCutR.Parent.Name = "inCutR";
+            bar.Controls.Add(lPre); bar.Controls.Add(lSuf); bar.Controls.Add(lCutL); bar.Controls.Add(lCutR);
+            _batchTabAffixCtl.Add(lPre); _batchTabAffixCtl.Add(iPre.Parent);
+            _batchTabAffixCtl.Add(lSuf); _batchTabAffixCtl.Add(iSuf.Parent);
+            _batchTabAffixCtl.Add(lCutL); _batchTabAffixCtl.Add(iCutL.Parent);
+            _batchTabAffixCtl.Add(lCutR); _batchTabAffixCtl.Add(iCutR.Parent);
+            ay += ih + hgap;
+
+            // ── Tab 2：模板 / chips / 序号（单行：模板框 + chips + 起始/位数/步长）──
+            int py = contentY;
+            int chipsH = Dpi.S(20);
+            int[] chipWs = new int[2];
+            int chipsTotalW = 0;
+            string[] ck2 = { "{name}", "{n}" };
+            string[] cl2 = { I18n.T("chip_name"), I18n.T("chip_index") };
+            // FlowLayoutPanel 默认每个子控件带 3px Margin，之前没算进去导致最后一个 chip 被裁
+            for (int i = 0; i < ck2.Length; i++)
+            {
+                chipWs[i] = BatchMeasure(cl2[i], 14);
+                chipsTotalW += chipWs[i] + (i > 0 ? hgap : 0);
+            }
+            chipsTotalW = Math.Max(Dpi.S(60), chipsTotalW);
+            // 序号参数宽度（三个短标签取同一列宽，避免“位数/步长”错位）
+            int seqLabelW2 = Math.Max(Dpi.S(32), Math.Max(
+                BatchMeasure(I18n.T("batch_start"), 8),
+                Math.Max(BatchMeasure(I18n.T("batch_digits"), 8), BatchMeasure(I18n.T("batch_step"), 8))));
+            int seqInputW = Dpi.S(44);
+            int seqTotalW = seqLabelW2 * 3 + seqInputW * 3 + hgap * 4 + pairGap * 2;
+            int tplW2 = Math.Max(Dpi.S(80), w - margin * 2 - chipsTotalW - seqTotalW - hgap * 2 - pairGap);
+            // 模板框
+            var tpl = BatchInput(bar, _bTpl, "tpl", margin, py, tplW2, ih);
+            tpl.Parent.Name = "tplWrap";
+            _batchTabPatternCtl.Add(tpl.Parent);
+            // chips（模板框右边，与 ih 居中对齐）
+            int chipsX2 = margin + tplW2 + hgap;
+            var chips2 = new FlowLayoutPanel
+            {
+                Location = new Point(chipsX2, py + (ih - chipsH) / 2),
+                Size = new Size(chipsTotalW, chipsH),
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Padding = Padding.Empty,
+                BackColor = Config.ListBg,
+                Tag = "batchChips",
+                Name = "batchChips",
+            };
+            for (int i = 0; i < ck2.Length; i++)
+            {
+                string token = ck2[i];
+                var chip = BatchButton(cl2[i], 0, 0, chipWs[i], Dpi.S(18), delegate
+                {
+                    int s = tpl.SelectionStart, len = tpl.SelectionLength;
+                    tpl.Text = tpl.Text.Substring(0, s) + token + tpl.Text.Substring(s + len);
+                    tpl.SelectionStart = s + token.Length;
+                    tpl.Focus();
+                }, false);
+                chip.Margin = Padding.Empty;
+                chips2.Controls.Add(chip);
+            }
+            bar.Controls.Add(chips2);
+            _batchTabPatternCtl.Add(chips2);
+            // 序号参数（chips 右边）
+            int seqX2 = chipsX2 + chipsTotalW + pairGap;
+            int lY2 = py + (ih - Dpi.S(20)) / 2;
+            var lStart = BatchLabel(I18n.T("batch_start"), seqX2, lY2, seqLabelW2);
+            var iStart = BatchInput(bar, _bStart.ToString(), "start", seqX2 + seqLabelW2 + hgap, py, seqInputW, ih);
+            seqX2 += seqLabelW2 + hgap + seqInputW + pairGap;
+            var lDigits = BatchLabel(I18n.T("batch_digits"), seqX2, lY2, seqLabelW2);
+            var iDigits = BatchInput(bar, _bDigits.ToString(), "digits", seqX2 + seqLabelW2 + hgap, py, seqInputW, ih);
+            seqX2 += seqLabelW2 + hgap + seqInputW + pairGap;
+            var lStep = BatchLabel(I18n.T("batch_step"), seqX2, lY2, seqLabelW2);
+            var iStep = BatchInput(bar, _bStep.ToString(), "step", seqX2 + seqLabelW2 + hgap, py, seqInputW, ih);
+            lStart.TextAlign = lDigits.TextAlign = lStep.TextAlign = ContentAlignment.MiddleCenter;
+            lStart.Name = "lblStart"; iStart.Parent.Name = "inStart";
+            lDigits.Name = "lblDigits"; iDigits.Parent.Name = "inDigits";
+            lStep.Name = "lblStep"; iStep.Parent.Name = "inStep";
+            bar.Controls.Add(lStart); bar.Controls.Add(lDigits); bar.Controls.Add(lStep);
+            _batchTabPatternCtl.Add(lStart); _batchTabPatternCtl.Add(iStart.Parent);
+            _batchTabPatternCtl.Add(lDigits); _batchTabPatternCtl.Add(iDigits.Parent);
+            _batchTabPatternCtl.Add(lStep); _batchTabPatternCtl.Add(iStep.Parent);
+            py += ih + hgap;
+
+            _batchFixedY = Math.Max(fy, Math.Max(ay, py));
+
+            // ── 卡片表头：原名 / 新名(+显示原名) / 扩展 ──
+            int headY = _batchFixedY;
+            var hOrig = BatchLabel(I18n.T("batch_col_original"), Dpi.S(4), headY + 2, Dpi.S(280));
+            var hNew = BatchLabel(I18n.T("batch_col_new"), Dpi.S(288), headY + 2, Dpi.S(200));
+            var hExt = BatchLabel(I18n.T("batch_col_ext"), w - Dpi.S(56), headY + 2, Dpi.S(52));
+            hOrig.Tag = "batchHeadOrig"; hNew.Tag = "batchHeadNew"; hExt.Tag = "batchHeadExt";
+            bar.Controls.Add(hOrig); bar.Controls.Add(hNew); bar.Controls.Add(hExt);
+            _batchShowOrig = new CheckBox
+            {
+                Text = I18n.T("batch_show_original"),
+                Location = new Point(Dpi.S(300), headY + 1),
+                Size = new Size(Dpi.S(110), Dpi.S(20)),
+                BackColor = Config.ListBg,
+                ForeColor = Config.ListFg,
+                Checked = false,
+                Tag = "noTint",
+            };
+            _batchShowOrig.CheckedChanged += delegate
+            {
+                if (_batchEditor == null) return;
+                _batchEditor.ShowOriginal = _batchShowOrig.Checked;
+                _batchEditor.Invalidate();
+            };
+            bar.Controls.Add(_batchShowOrig);
+            _batchFixedY += Dpi.S(22);
+            SetBatchTab(0);
+
+            // ── 文本编辑区（移植 CR 内核：拖动框选 / 多光标 / 自动滚动）──
+            _batchEditor = new ColumnEditor { Tag = "noTint" };
+            _batchEditor.Originals = _batchOrigStems;
+            _batchEditor.Exts = _batchExts;
+            _batchEditor.ShowOriginal = _batchShowOrig.Checked;
+            _batchEditor.RowFlags = BatchFlags;
+            _batchEditor.Changed += delegate
+            {
+                // 用户在编辑器里手工改过名称时，把结果并入基线，切 Tab / 改参数都不丢失
+                if (!_batchSyncingLines && _batchEditor != null) _batchBaseLines = _batchEditor.Lines;
+                ComputeBatchPreview();
+            };
+            _batchEditor.Apply = delegate { ApplyBatchRename(); };
+            _batchEditor.Cancel = delegate { CloseBatchRename(); };
+            bar.Controls.Add(_batchEditor);
+            SetBatchEditorLinesQuiet(BatchInitialLines());
+
+            // ── 底部操作行：状态 + 取消/应用（位置由 LayoutBatchBarInner 随高度安排）──
+            _batchStatus = new Label
+            {
+                Font = Config.ListHeaderFont(),
+                ForeColor = Config.ListMu,
+                BackColor = Config.ListBg,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Tag = "noTint",
+            };
+            bar.Controls.Add(_batchStatus);
+            _batchCancel = (BatchBtn)BatchButton(I18n.T("batch_cancel"), 0, 0, Dpi.S(58), Dpi.S(22), delegate { CloseBatchRename(); }, false);
+            bar.Controls.Add(_batchCancel);
+            _batchOk = (BatchBtn)BatchButton(I18n.T("batch_apply"), 0, 0, Dpi.S(62), Dpi.S(22), delegate { ApplyBatchRename(); }, true);
+            bar.Controls.Add(_batchOk);
+            parent.Controls.Add(bar);
+            LayoutBatchBarWide();
+            LayoutBatchBarInner();
+            ComputeBatchPreview();
+        }
+
+        private Control BatchBarCtl(string name)
+        {
+            if (_batchBar == null) return null;
+            foreach (Control c in _batchBar.Controls)
+                if (string.Equals(c.Name, name, StringComparison.Ordinal)) return c;
+            return null;
+        }
+
+        // 短标签/按钮按实际文字测量宽度，避免“删开头”“区分大小写”等被固定宽度截断
+        private static int BatchMeasure(string text, int padPx)
+        {
+            int measured = TextRenderer.MeasureText(text ?? "", Config.ListHeaderFont()).Width + Dpi.S(padPx);
+            return Math.Max(Dpi.S(24), measured);
+        }
+
+        // 外层圆角框改宽时，内嵌 TextBox 必须同步改宽，否则只剩外框在动
+        private static void BatchSetInput(Control wrap, int x, int y, int width, int height)
+        {
+            if (wrap == null) return;
+            wrap.SetBounds(x, y, width, height);
+            foreach (Control child in wrap.Controls)
+            {
+                var tb = child as TextBox;
+                if (tb == null) continue;
+                int tbH = TextRenderer.MeasureText("Ag国", Config.ListItemFont()).Height;
+                tb.Location = new Point(Dpi.S(5), Math.Max(0, (height - tbH) / 2));
+                tb.Size = new Size(Math.Max(1, width - Dpi.S(10)), tbH);
+            }
+            wrap.Invalidate();
+        }
+
+        // 窗口宽度变化后整条重排：Tab/还原按钮、三个 Tab 的所有输入框、标签、
+        // checkbox、chips 与序号参数全部按当前宽度重新算，而不是只改三个输入框外框。
+        private void LayoutBatchBarWide()
+        {
+            if (_batchBar == null) return;
+            int w = _batchBar.Width;
+            int ih = Dpi.S(24);
+            int margin = Dpi.S(4);
+            int hgap = Dpi.S(4);
+            int pairGap = Dpi.S(10);
+
+            // 顶部三段 Tab + 还原按钮
+            int tabH = Dpi.S(24);
+            int resetW = Math.Max(Dpi.S(52), BatchMeasure("↺ " + I18n.T("batch_reset"), 12));
+            int tabW = (w - Dpi.S(8) - Dpi.S(6) - resetW - Dpi.S(4)) / 3;
+            if (tabW < Dpi.S(40)) tabW = Dpi.S(40);
+            int tabY = _batchTabFindBtn != null ? _batchTabFindBtn.Top : Dpi.S(2);
+            if (_batchTabFindBtn != null) _batchTabFindBtn.SetBounds(margin, tabY, tabW, tabH);
+            if (_batchTabAffixBtn != null) _batchTabAffixBtn.SetBounds(margin + tabW + Dpi.S(3), tabY, tabW, tabH);
+            if (_batchTabPatternBtn != null) _batchTabPatternBtn.SetBounds(margin + (tabW + Dpi.S(3)) * 2, tabY, tabW, tabH);
+            if (_batchResetBtn != null)
+                _batchResetBtn.SetBounds(margin + (tabW + Dpi.S(3)) * 3 + margin, tabY, resetW, tabH);
+
+            // Tab 0：查找 / → / 替换 / 正则 / 区分大小写
+            int arrowW = Dpi.S(16);
+            int ckW = Math.Max(Dpi.S(52), BatchMeasure(I18n.T("batch_regex"), 18));
+            int csW = Math.Max(Dpi.S(72), BatchMeasure(I18n.T("batch_case"), 18));
+            int findW = Math.Max(Dpi.S(80), (w - margin * 2 - hgap * 4 - arrowW - ckW - csW) / 2);
+            var findWrap = BatchBarCtl("findWrap");
+            int fy = findWrap != null ? findWrap.Top : Dpi.S(2) + tabH + Dpi.S(3);
+            BatchSetInput(findWrap, margin, fy, findW, ih);
+            int arrowX = margin + findW + hgap;
+            var arrow = BatchBarCtl("findArrow");
+            if (arrow != null) arrow.SetBounds(arrowX, arrow.Top, arrowW, arrow.Height);
+            int replX = arrowX + arrowW + hgap;
+            BatchSetInput(BatchBarCtl("replWrap"), replX, fy, findW, ih);
+            int ckX = replX + findW + hgap;
+            var re = BatchBarCtl("re"); if (re != null) re.SetBounds(ckX, re.Top, ckW, Dpi.S(20));
+            var cs = BatchBarCtl("cs"); if (cs != null) cs.SetBounds(ckX + ckW + hgap, cs.Top, csW, Dpi.S(20));
+
+            // Tab 1：前缀 / 后缀 / 删开头 / 删结尾
+            int preW = BatchMeasure(I18n.T("batch_lbl_prefix"), 10);
+            int sufW = BatchMeasure(I18n.T("batch_lbl_suffix"), 10);
+            int cutLW = BatchMeasure(I18n.T("batch_lbl_cut_start"), 10);
+            int cutRW = BatchMeasure(I18n.T("batch_lbl_cut_end"), 10);
+            int numInputW = Dpi.S(44);
+            int txtInputW = Math.Max(Dpi.S(55),
+                (w - margin * 2 - preW - sufW - cutLW - cutRW - numInputW * 2 - hgap * 4 - pairGap * 3) / 2);
+            var preWrap = BatchBarCtl("inPre");
+            int ay = preWrap != null ? preWrap.Top : fy;
+            int labelY = ay + (ih - Dpi.S(20)) / 2;
+            int ax = margin;
+            var lPre = BatchBarCtl("lblPre"); if (lPre != null) lPre.SetBounds(ax, labelY, preW, Dpi.S(20));
+            ax += preW + hgap;
+            BatchSetInput(preWrap, ax, ay, txtInputW, ih);
+            ax += txtInputW + pairGap;
+            var lSuf = BatchBarCtl("lblSuf"); if (lSuf != null) lSuf.SetBounds(ax, labelY, sufW, Dpi.S(20));
+            ax += sufW + hgap;
+            BatchSetInput(BatchBarCtl("inSuf"), ax, ay, txtInputW, ih);
+            ax += txtInputW + pairGap;
+            var lCutL = BatchBarCtl("lblCutL"); if (lCutL != null) lCutL.SetBounds(ax, labelY, cutLW, Dpi.S(20));
+            ax += cutLW + hgap;
+            BatchSetInput(BatchBarCtl("inCutL"), ax, ay, numInputW, ih);
+            ax += numInputW + pairGap;
+            var lCutR = BatchBarCtl("lblCutR"); if (lCutR != null) lCutR.SetBounds(ax, labelY, cutRW, Dpi.S(20));
+            ax += cutRW + hgap;
+            BatchSetInput(BatchBarCtl("inCutR"), ax, ay, numInputW, ih);
+
+            // Tab 2：模板 / chips / 起始 / 位数 / 步长
+            int chipsTotalW = 0;
+            string[] cl2 = { I18n.T("chip_name"), I18n.T("chip_index") };
+            for (int i = 0; i < cl2.Length; i++)
+                chipsTotalW += BatchMeasure(cl2[i], 14) + (i > 0 ? hgap : 0);
+            chipsTotalW = Math.Max(Dpi.S(60), chipsTotalW);
+            int seqLabelW2 = Math.Max(Dpi.S(32), Math.Max(
+                BatchMeasure(I18n.T("batch_start"), 8),
+                Math.Max(BatchMeasure(I18n.T("batch_digits"), 8), BatchMeasure(I18n.T("batch_step"), 8))));
+            int seqInputW = Dpi.S(44);
+            int seqTotalW = seqLabelW2 * 3 + seqInputW * 3 + hgap * 4 + pairGap * 2;
+            int tplW2 = Math.Max(Dpi.S(80), w - margin * 2 - chipsTotalW - seqTotalW - hgap * 2 - pairGap);
+            var tplWrap = BatchBarCtl("tplWrap");
+            int py = tplWrap != null ? tplWrap.Top : fy;
+            BatchSetInput(tplWrap, margin, py, tplW2, ih);
+            int chipsX = margin + tplW2 + hgap;
+            var flp = BatchBarCtl("batchChips") as FlowLayoutPanel;
+            if (flp != null) flp.SetBounds(chipsX, flp.Top, chipsTotalW, Dpi.S(20));
+            int seqX = chipsX + chipsTotalW + pairGap;
+            int seqY = py + (ih - Dpi.S(20)) / 2;
+            BatchSetInput(BatchBarCtl("inStart"), seqX + seqLabelW2 + hgap, py, seqInputW, ih);
+            var lStart = BatchBarCtl("lblStart"); if (lStart != null) lStart.SetBounds(seqX, seqY, seqLabelW2, Dpi.S(20));
+            seqX += seqLabelW2 + hgap + seqInputW + pairGap;
+            BatchSetInput(BatchBarCtl("inDigits"), seqX + seqLabelW2 + hgap, py, seqInputW, ih);
+            var lDigits = BatchBarCtl("lblDigits"); if (lDigits != null) lDigits.SetBounds(seqX, seqY, seqLabelW2, Dpi.S(20));
+            seqX += seqLabelW2 + hgap + seqInputW + pairGap;
+            BatchSetInput(BatchBarCtl("inStep"), seqX + seqLabelW2 + hgap, py, seqInputW, ih);
+            var lStep = BatchBarCtl("lblStep"); if (lStep != null) lStep.SetBounds(seqX, seqY, seqLabelW2, Dpi.S(20));
+        }
+
+        // 文本编辑区 + 底部操作行随改名条高度重排（编辑区全宽铺满）
+        private void LayoutBatchBarInner()
+        {
+            if (_batchBar == null) return;
+            int w = _batchBar.Width;
+            int paneY = _batchFixedY;
+            int actY = Math.Max(paneY + Dpi.S(62), _batchBar.Height - Dpi.S(26));
+            int paneH = Math.Max(Dpi.S(44), actY - Dpi.S(6) - paneY);
+
+            int origW = _batchShowOrig != null && _batchShowOrig.Checked ? Dpi.S(280) : 0;
+            foreach (Control c in _batchBar.Controls)
+            {
+                string tag = c.Tag as string;
+                if (tag == "batchHeadOrig")
+                {
+                    c.Visible = origW > 0;
+                    c.SetBounds(Dpi.S(4), paneY - Dpi.S(22), origW, Dpi.S(20));
+                }
+                else if (tag == "batchHeadNew")
+                {
+                    c.SetBounds(Dpi.S(4) + origW + Dpi.S(22), paneY - Dpi.S(22),
+                        Math.Max(Dpi.S(60), w - Dpi.S(8) - origW - Dpi.S(22) - Dpi.S(52)), Dpi.S(20));
+                }
+                else if (tag == "batchHeadExt")
+                {
+                    c.SetBounds(w - Dpi.S(56), paneY - Dpi.S(22), Dpi.S(52), Dpi.S(20));
+                }
+            }
+            if (_batchShowOrig != null) _batchShowOrig.Location = new Point(Dpi.S(4) + origW + Dpi.S(110), paneY - Dpi.S(23));
+
+            if (_batchEditor != null) _batchEditor.SetBounds(Dpi.S(4), paneY, w - Dpi.S(8), paneH);
+
+            if (_batchStatus != null)
+            {
+                _batchStatus.Location = new Point(Dpi.S(4), actY + 2);
+                _batchStatus.Size = new Size(Math.Max(Dpi.S(60), w - Dpi.S(134)), Dpi.S(22));
+            }
+            if (_batchCancel != null) _batchCancel.Location = new Point(w - Dpi.S(128), actY + 1);
+            if (_batchOk != null) _batchOk.Location = new Point(w - Dpi.S(66), actY + 1);
+        }
+
+        // 手柄拖拽调高：只改改条自身高度；改条在独立 PreviewForm 里，
+        // 不再影响 PopupForm 列表区（列表让位逻辑已全部移除）
+        private void ApplyBatchBarHeight(int h)
+        {
+            if (_batchBar == null) return;
+            int minH = _batchFixedY + Dpi.S(38) + Dpi.S(28);
+            // 改条高度上限：PreviewForm 窗口至少有 60px 给标题栏等空间；
+            // 如果宿主窗口已存在则用上限保护窗口不超过屏幕，否则只保底
+            int maxH = minH + Dpi.S(400);
+            if (_batchPreviewForm != null)
+            {
+                int avail = Screen.FromControl(this).WorkingArea.Height - Dpi.S(40) - _batchPreviewForm._toolbarH;
+                maxH = Math.Max(minH, Math.Min(avail, maxH));
+            }
+            h = Math.Max(minH, Math.Min(h, maxH));
+            int delta = h - _batchBar.Height;
+            if (delta == 0) return;
+            _batchH = h;
+            _batchBar.Height = h;
+            LayoutBatchBarInner();
+            // 同步 PreviewForm 窗口尺寸（内容区高度 = 改条高度）
+            if (_batchPreviewForm != null)
+            {
+                int toolbarH = _batchPreviewForm._toolbarH;
+                _batchPreviewForm.ClientSize = new Size(
+                    _batchPreviewForm.ClientSize.Width,
+                    toolbarH + h);
+            }
+        }
+
+        // 记住用户调整后的批量重命名窗口尺寸（逻辑像素，延迟落盘避免频繁写 config.json）
+        private void RememberBatchWindowSize()
+        {
+            if (_batchPreviewForm == null || _batchPreviewForm.IsDisposed || !_batchPreviewForm.IsHandleCreated) return;
+            int w = Dpi.UnS(_batchPreviewForm.ClientSize.Width);
+            int h = Dpi.UnS(_batchPreviewForm.ClientSize.Height);
+            if (w <= 0 || h <= 0) return;
+            Config.BatchRenameW = w;
+            Config.BatchRenameH = h;
+            _batchH = Math.Max(Dpi.S(120), _batchPreviewForm.ClientSize.Height - _batchPreviewForm._toolbarH);
+            if (_batchSizeSaveTimer == null)
+            {
+                _batchSizeSaveTimer = new Timer { Interval = 500 };
+                _batchSizeSaveTimer.Tick += (s, e) => { _batchSizeSaveTimer.Stop(); try { Config.Save(); } catch { } };
+            }
+            _batchSizeSaveTimer.Stop();
+            _batchSizeSaveTimer.Start();
+        }
+
+        private void SetBatchTab(int index)
+        {
+            _batchTab = index;
+            Action<BatchBtn, int> mark = delegate(BatchBtn btn, int i)
+            {
+                if (btn == null) return;
+                btn.Primary = i == index;
+                btn.Look();
+                btn.Invalidate();
+            };
+            mark(_batchTabFindBtn, 0);
+            mark(_batchTabAffixBtn, 1);
+            mark(_batchTabPatternBtn, 2);
+            foreach (Control c in _batchTabFindCtl) c.Visible = index == 0;
+            foreach (Control c in _batchTabAffixCtl) c.Visible = index == 1;
+            foreach (Control c in _batchTabPatternCtl) c.Visible = index == 2;
+            // 切换 Tab 只切换工具面板，绝不覆盖编辑器名称：
+            // 否则在查找替换 Tab 改好的名字（或手工编辑）切到模板 Tab 会被"{name}"复原
+            if (_batchBar != null) _batchBar.Invalidate();
+        }
+
+        private void UpdateBatchOrig()
+        {
+            if (_batchEditor == null) return;
+            _batchEditor.Originals = _batchOrigStems;
+            _batchEditor.Exts = _batchExts;
+        }
+
+        // 当前基线名称（初始为原名；重置后回到原名）
+        private string[] BatchInitialLines()
+        {
+            if (_batchRows == null || _batchRows.Count == 0) return new[] { "" };
+            if (_batchBaseLines == null || _batchBaseLines.Length != _batchRows.Count)
+            {
+                _batchBaseLines = _batchOrigStems != null ? _batchOrigStems.ToArray() : new string[_batchRows.Count];
+                if (_batchBaseLines.Length != _batchRows.Count)
+                    Array.Resize(ref _batchBaseLines, _batchRows.Count);
+            }
+            return (string[])_batchBaseLines.Clone();
+        }
+
+        // 程序设行时抑制 Changed 回写基线（SetLines 内部会触发两次 Changed）
+        private void SetBatchEditorLinesQuiet(IEnumerable<string> lines)
+        {
+            if (_batchEditor == null) return;
+            _batchSyncingLines = true;
+            try { _batchEditor.SetLines(lines); }
+            finally { _batchSyncingLines = false; }
+        }
+
+        // 用当前 Tab 的参数作用于基线重新生成显示行：逐字输入不会把工具效果反复叠加，
+        // 同时上一次 Tab 的结果与手工编辑都保存在 _batchBaseLines 中
+        private void RegenerateBatchLines()
+        {
+            if (_batchEditor == null || _batchRows == null) return;
+            string[] baseLines = BatchInitialLines();
+            var lines = new string[_batchRows.Count];
+            for (int i = 0; i < lines.Length; i++)
+                lines[i] = BatchPipelineName(_batchRows[i], baseLines[i], i);
+            SetBatchEditorLinesQuiet(lines);
+        }
+
+        private void UpdateBatchBoxLabel() { }   // 已移到 PopupForm 列表区，保留空方法避免残留调用崩溃
+
+        private RowFlag BatchFlags(int i)
+        {
+            if (_batchRows == null || i < 0 || i >= _batchRows.Count) return RowFlag.Bad;
+            if (_batchRows[i].BatchBad) return RowFlag.Bad;
+            if (_batchOrigStems != null && i < _batchOrigStems.Count && _batchEditor != null)
+            {
+                string[] lines = _batchEditor.Lines;
+                if (i < lines.Length && lines[i] != _batchOrigStems[i]) return RowFlag.Changed;
+                string[] exts = _batchEditor.ExtValues;
+                if (_batchExts != null && i < _batchExts.Count && i < exts.Length && exts[i] != _batchExts[i])
+                    return RowFlag.Changed;
+            }
+            return RowFlag.None;
+        }
+
+        private void BatchSetText(string tag, string text)
+        {
+            foreach (var c in _batchInputs)
+            {
+                var t = c as TextBox;
+                if (t != null && string.Equals(t.Tag as string, tag, StringComparison.Ordinal)) { t.Text = text; return; }
+            }
+        }
+
+        private void BatchSetCheck(string tag, bool on)
+        {
+            foreach (var c in _batchInputs)
+            {
+                var cb = c as CheckBox;
+                if (cb != null && string.Equals(cb.Tag as string, tag, StringComparison.Ordinal)) { cb.Checked = on; return; }
+            }
+        }
+
+        private void Batch_Changed(object sender, EventArgs e)
+        {
+            if (_batchResetting) return;
+            _bTpl = BatchText("tpl"); _bFind = BatchText("find"); _bRepl = BatchText("repl");
+            _bPrefix = BatchText("prefix"); _bSuffix = BatchText("suffix");
+            _bCutL = BatchInt("cutl", 0, 0, 999); _bCutR = BatchInt("cutr", 0, 0, 999);
+            _bStart = BatchInt("start", 1, -9999, 9999); _bDigits = BatchInt("digits", 3, 1, 9);
+            _bStep = BatchInt("step", 1, -999, 999);
+            _bRe = BatchCheck("re"); _bCs = BatchCheck("cs");
+            RegenerateBatchLines();
+            ComputeBatchPreview();
+        }
+
+        // 当前激活 Tab 的工具对基线名称 baseStem 的结果（第 k 项、不含扩展名）
+        private string BatchPipelineName(RowLabel row, string baseStem, int k)
+        {
+            string stem = baseStem ?? "";
+            string nb = stem;
+            try
+            {
+                if (_batchTab == 1)
+                {
+                    int l = _bCutL, r = _bCutR;
+                    if (l < 0) l = 0;
+                    if (l > stem.Length) l = stem.Length;
+                    if (r < 0) r = 0;
+                    if (r > stem.Length - l) r = stem.Length - l;
+                    nb = (_bPrefix ?? "") + stem.Substring(l, stem.Length - l - r) + (_bSuffix ?? "");
+                }
+                else if (_batchTab == 2)
+                {
+                    string date = "";
+                    try { date = File.GetLastWriteTime(row.Full).ToString("yyyy-MM-dd"); } catch { }
+                    string sz = (row.SizeText ?? "").Replace(" ", "");
+                    nb = (_bTpl ?? "{name}").Replace("{name}", stem)
+                              .Replace("{n}", BatchPad(_bStart + k * _bStep, _bDigits))
+                              .Replace("{date}", date).Replace("{size}", sz);
+                }
+                else if (!string.IsNullOrEmpty(_bFind))
+                {
+                    var opts = RegexOptions.Multiline | (_bCs ? RegexOptions.None : RegexOptions.IgnoreCase);
+                    var re = new Regex(_bRe ? _bFind : Regex.Escape(_bFind), opts);
+                    nb = re.Replace(stem, _bRepl ?? "");
+                }
+            }
+            catch { }
+            return nb;
+        }
+
+        private void Batch_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Return) { e.SuppressKeyPress = true; ApplyBatchRename(); }
+            else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; CloseBatchRename(); }
+        }
+
+        private void ComputeBatchPreview()
+        {
+            if (_batchRows == null || _batchBar == null || _batchRows.Count == 0) return;
+            var names = new Dictionary<RowLabel, string>();
+            var bad = new HashSet<RowLabel>();
+            var seen = new Dictionary<string, RowLabel>(StringComparer.OrdinalIgnoreCase);
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string dir = Path.GetDirectoryName(_batchRows[0].Full);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                try
+                {
+                    foreach (var f in Directory.GetFileSystemEntries(dir)) existing.Add(Path.GetFileName(f));
+                }
+                catch { }
+            }
+            string[] lines = _batchEditor != null ? _batchEditor.Lines : BatchInitialLines();
+            string[] exts = _batchEditor != null ? _batchEditor.ExtValues
+                : (_batchExts != null ? _batchExts.ToArray() : null);
+            bool mismatch = lines.Length != _batchRows.Count;
+            int k = 0;
+            foreach (var row in _batchRows)
+            {
+                string cur = Path.GetFileName(row.Full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (mismatch)
+                {
+                    names[row] = cur;
+                    bad.Add(row);
+                    k++;
+                    continue;
+                }
+                string nb = lines[k] ?? "";
+                string ext = exts != null && k < exts.Length ? exts[k] : "";
+                string nn = (nb ?? "") + ext;
+                names[row] = nn;
+                if (string.IsNullOrWhiteSpace(nn) ||
+                    nn.IndexOfAny(new[] { '\\', '/', ':', '*', '?', '"', '<', '>', '|' }) >= 0)
+                    bad.Add(row);
+                RowLabel other;
+                if (seen.TryGetValue(nn, out other) && other != row) { bad.Add(row); bad.Add(other); }
+                seen[nn] = row;
+                if (existing.Contains(nn) && !string.Equals(nn, cur, StringComparison.OrdinalIgnoreCase)) bad.Add(row);
+                k++;
+            }
+            int changed = 0;
+            foreach (var p in names)
+            {
+                string cur = Path.GetFileName(p.Key.Full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!string.Equals(cur, p.Value, StringComparison.Ordinal)) changed++;
+            }
+            foreach (var r in _rows)
+            {
+                string nn;
+                if (names.TryGetValue(r, out nn))
+                {
+                    r.BatchNewName = nn;
+                    r.BatchBad = bad.Contains(r);
+                    ApplySel(r);   // 异常只改文字颜色，保留正常底色/选中态
+                }
+                else if (r.BatchNewName != null || r.BatchBad)
+                {
+                    r.BatchNewName = null; r.BatchBad = false; ApplySel(r);
+                }
+                r.Invalidate();
+            }
+            if (_batchStatus != null)
+            {
+                if (mismatch)
+                {
+                    _batchStatus.Text = string.Format(I18n.T("batch_status_mismatch"), lines.Length, _batchRows.Count);
+                    _batchStatus.ForeColor = Color.FromArgb(220, 38, 38);
+                }
+                else
+                {
+                    _batchStatus.Text = bad.Count > 0
+                        ? string.Format(I18n.T("batch_status_bad"), bad.Count)
+                        : string.Format(I18n.T("batch_status_changed"), changed, names.Count);
+                    _batchStatus.ForeColor = bad.Count > 0 ? Color.FromArgb(220, 38, 38) : Config.ListMu;
+                }
+            }
+            if (_batchOk != null) _batchOk.SetOk(!mismatch && bad.Count == 0 && changed > 0);
+            if (_batchEditor != null) _batchEditor.RefreshOverlay();
+        }
+
+        private void OpenBatchRename(List<RowLabel> rows)
+        {
+            if (rows == null || rows.Count < 2 || _listPanel == null) return;
+            // 批量改名期间列表必须固定，否则选中行/改名过程会被自动关闭或重建打断
+            if (!_pinned) TogglePinPopup();
+            _batchRows = rows.ToList();
+            _batchPaths = _batchRows.Select(r => r.Full).ToList();
+            _batchOrigStems = _batchRows.Select(delegate(RowLabel r)
+            {
+                string s, e; SplitBatchName(r.Full, out s, out e); return s;
+            }).ToList();
+            _batchExts = _batchRows.Select(delegate(RowLabel r)
+            {
+                string s, e; SplitBatchName(r.Full, out s, out e); return e;
+            }).ToList();
+            _batchBaseLines = _batchOrigStems.ToArray();
+            if (string.IsNullOrEmpty(_bTpl)) _bTpl = "{name}";
+            // 创建独立 PreviewForm 作为批量重命名宿主
+            _batchPreviewForm = new PreviewForm();
+            _batchPreviewForm.EnterBatchMode(CloseBatchRename);
+            // 尺寸：优先套用记住的窗口尺寸（逻辑像素）；未设置时宽用 PopupForm 宽、高 = 工具栏 + 改条默认高度
+            var work = Screen.FromControl(this).WorkingArea;
+            int toolbarH = _batchPreviewForm._toolbarH;
+            int pvW, pvH;
+            if (Config.BatchRenameW > 0 && Config.BatchRenameH > 0)
+            {
+                pvW = Math.Max(Dpi.S(520), Math.Min(Dpi.S(Config.BatchRenameW), work.Width - Dpi.S(20)));
+                pvH = Math.Max(toolbarH + Dpi.S(150), Math.Min(Dpi.S(Config.BatchRenameH), work.Height - Dpi.S(20)));
+            }
+            else
+            {
+                pvW = Math.Max(Dpi.S(520), Math.Min(Dpi.S(720), _panelW));
+                pvH = toolbarH + BatchBarH();
+            }
+            _batchPreviewForm.ClientSize = new Size(pvW, pvH);
+            _batchH = Math.Max(Dpi.S(120), pvH - toolbarH);
+            // 位置：与其他预览窗口一致，优先贴在列表右侧；右侧放不下再退到左侧/下方
+            int gap = Config.SubGap > 0 ? Config.SubGap : Dpi.S(10);
+            Point pvLoc = new Point(Right + gap, Top);
+            if (pvLoc.X + _batchPreviewForm.Width > work.Right)
+                pvLoc = new Point(Left - _batchPreviewForm.Width - gap, Top);
+            if (pvLoc.X < work.Left)
+                pvLoc = new Point(Math.Max(work.Left + Dpi.S(4), Right - _batchPreviewForm.Width), Bottom + Dpi.S(4));
+            _batchPreviewForm.StartPosition = FormStartPosition.Manual;
+            _batchPreviewForm.Location = pvLoc;
+            // 先强制布局一次，让 _scrollPanel 拿到正确尺寸（构造时还没 Handle，ApplyLayout 不会自动跑）
+            _batchPreviewForm.ApplyLayoutNow();
+            // 构建改条，加到 PreviewForm 的 _scrollPanel 容器
+            BuildBatchBar(_batchPreviewForm._scrollPanel);
+            // 让改条跟随宿主窗口尺寸变化，并记住用户调整后的窗口尺寸
+            _batchPreviewForm.Resize += delegate
+            {
+                if (_batchPreviewForm == null || _batchPreviewForm.IsDisposed) return;
+                if (_batchBar != null)
+                {
+                    _batchBar.Size = _batchPreviewForm._scrollPanel.ClientSize;
+                    LayoutBatchBarWide();
+                    LayoutBatchBarInner();
+                }
+                RememberBatchWindowSize();
+            };
+            _batchPreviewForm.Show();
+            _batchPreviewForm.Activate();
+            // 批量重命名窗口是独立预览窗，不阻塞主循环的悬停检测（用户可以在打开重命名的同时继续悬停预览其他文件）
+            if (_batchEditor != null) _batchEditor.FocusEditor();
+            else if (_batchInputs.Count > 0) _batchInputs[0].Focus();
+        }
+
+        private void CloseBatchRename()
+        {
+            if (_batchBar == null && _batchPreviewForm == null) return;
+            foreach (var r in _rows)
+            {
+                if (r.BatchNewName == null && !r.BatchBad) continue;
+                r.BatchNewName = null; r.BatchBad = false; ApplySel(r); r.Invalidate();
+            }
+            var bar = _batchBar;
+            _batchBar = null;
+            _batchRows = null;
+            _batchPaths = null;
+            _batchCancel = null;
+            _batchOk = null;
+            _batchStatus = null;
+            _batchEditor = null;
+            _batchOrigStems = null;
+            _batchExts = null;
+            _batchBaseLines = null;
+            _batchShowOrig = null;
+            _batchTabFindBtn = _batchTabAffixBtn = _batchTabPatternBtn = _batchResetBtn = null;
+            _batchInputs.Clear();
+            if (bar != null)
+            {
+                var host = _batchPreviewForm;
+                try
+                {
+                    if (host != null && !host.IsDisposed && host._scrollPanel != null
+                        && host._scrollPanel.Controls.Contains(bar))
+                        host._scrollPanel.Controls.Remove(bar);
+                    bar.Dispose();
+                }
+                catch { }
+            }
+            // 关闭 PreviewForm（如果还在）
+            var pv = _batchPreviewForm;
+            _batchPreviewForm = null;
+            if (pv != null && !pv.IsDisposed)
+            {
+                pv.Close();   // FormClosed 会再次回调 CloseBatchRename，但此时 _batchBar 已 null 会直接 return
+            }
+        }
+
+        private void ApplyBatchRename()
+        {
+            if (_batchRows == null || _batchOk == null || !_batchOk.OkEnabled) return;
+            var plan = new List<KeyValuePair<string, string>>();
+            foreach (var row in _batchRows)
+            {
+                string nn = row.BatchNewName;
+                if (string.IsNullOrEmpty(nn)) continue;
+                string cur = Path.GetFileName(row.Full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!string.Equals(cur, nn, StringComparison.Ordinal)) plan.Add(new KeyValuePair<string, string>(row.Full, nn));
+            }
+            if (plan.Count == 0) return;
+            string dir = Path.GetDirectoryName(plan[0].Key);
+            var done = new List<KeyValuePair<string, string>>();
+            _suppressPanelRefresh = true;
+            try
+            {
+                foreach (var kv in plan)
+                {
+                    if (!RenamePath(kv.Key, kv.Value)) continue;
+                    string nd = Path.GetDirectoryName(kv.Key);
+                    string newFull = Path.Combine(nd, Path.GetFileName(kv.Value));
+                    done.Add(new KeyValuePair<string, string>(newFull, kv.Key));
+                    if (Directory.Exists(newFull)) Program.RebasePaths(kv.Key, newFull);
+                }
+            }
+            finally { _suppressPanelRefresh = false; }
+            if (done.Count == 0) return;
+            _renameUndo.Push(done);
+            _undoStack.Push(() =>
+            {
+                if (_renameUndo.Count > 0 && ReferenceEquals(_renameUndo.Peek(), done)) UndoBatchRename();
+            });
+            CloseBatchRename();
+            RefreshPanel();
+            if (!string.IsNullOrEmpty(dir)) Program.RefreshPanelsShowing(dir, null);
+        }
+
+        private void UndoBatchRename()
+        {
+            if (_renameUndo.Count == 0) return;
+            var items = _renameUndo.Pop();
+            _suppressPanelRefresh = true;
+            try
+            {
+                foreach (var kv in items)
+                {
+                    string oldName = Path.GetFileName(kv.Value.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    if (RenamePath(kv.Key, oldName) && Directory.Exists(kv.Value)) Program.RebasePaths(kv.Key, kv.Value);
+                }
+            }
+            finally { _suppressPanelRefresh = false; }
+            if (_batchBar != null) CloseBatchRename();
+            RefreshPanel();
+            foreach (var kv in items)
+            {
+                string d = Path.GetDirectoryName(kv.Value);
+                if (!string.IsNullOrEmpty(d)) { Program.RefreshPanelsShowing(d, null); break; }
+            }
+        }
+
+        #endregion
     }
 
     internal class DarkColorTable : ProfessionalColorTable
@@ -9444,7 +14779,7 @@ namespace HoverExplorer
         private readonly Rectangle _inner;        // 内缩触发区（窗口内相对坐标）
         private readonly bool _fullItem;           // 全零：整条目淡底
 
-        public HighlightOverlay(Rectangle r, bool iconTile)
+        public HighlightOverlay(Rectangle r, bool iconTile, Rectangle? innerAbs = null)
         {
             FormBorderStyle = FormBorderStyle.None;
             TopMost = true;
@@ -9453,10 +14788,15 @@ namespace HoverExplorer
             MinimumSize = new Size(1, 1);
             Bounds = r;
 
-            _fullItem = Program.TriggersOff(iconTile);
+            _fullItem = !innerAbs.HasValue && Program.TriggersOff(iconTile);
             if (_fullItem)
             {
                 _inner = new Rectangle(0, 0, Width, Height);
+            }
+            else if (innerAbs.HasValue)
+            {
+                Rectangle z = innerAbs.Value;
+                _inner = new Rectangle(z.X - r.X, z.Y - r.Y, z.Width, z.Height);
             }
             else
             {
@@ -9563,5 +14903,7 @@ namespace HoverExplorer
                 finally { NativeMethods.ReleaseDC(IntPtr.Zero, hdcScreen); }
             }
         }
+
+
     }
 }

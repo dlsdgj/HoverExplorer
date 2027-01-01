@@ -285,6 +285,8 @@ namespace HoverExplorer.Wpf
                 }
             }
             catch { }
+            // 外部快捷动作/托盘菜单切主题时，顶栏分段也要跟着走，否则面板内容变了但按钮仍停在旧主题
+            if (_themeSegment != null) ApplySegmentSelection(_themeSegment, dark ? 1 : 0);
         }
 
         internal static void Activate()

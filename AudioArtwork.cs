@@ -60,6 +60,7 @@ namespace HoverExplorer
             }
             if (info.Cover == null)
             {
+                // 外部默认图片（用户自定义）优先，兼容旧行为
                 try
                 {
                     string defaultCover = Path.Combine(
@@ -72,9 +73,23 @@ namespace HoverExplorer
                         using (var tmp = Image.FromStream(fs))
                             info.Cover = new Bitmap(tmp);
                 } catch { }
+                // 内置默认封面：随程序嵌入，用户没放自定义图片时使用
+                if (info.Cover == null)
+                {
+                    try
+                    {
+                        using (var rs = typeof(AudioArtwork).Assembly.GetManifestResourceStream("HoverExplorer.default_cover.png"))
+                        {
+                            if (rs != null)
+                                using (var tmp = Image.FromStream(rs))
+                                    info.Cover = new Bitmap(tmp);
+                        }
+                    }
+                    catch { }
+                }
                 if (info.Cover == null)
                     try { info.Cover = Placeholder(audioPath); } catch { }
-                info.HasCover = false;
+                info.HasCover = false;   // 默认封面不触发封面取色换肤
             }
             if (info.Cover != null)
             {

@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using System.Drawing.Text;
 
 namespace HoverExplorer.Wpf
@@ -156,6 +159,274 @@ namespace HoverExplorer.Wpf
         }
     }
 
+    // 弹出式颜色选择器：HSV 取色板 + 色相/透明度滑条 + HEX 输入 + 常用色。
+    // 替代旧的系统 ColorDialog（无取色板、只能输数值），点色块直接弹出即可拖选。
+    public class ColorPicker : Control
+    {
+        private static readonly string[] Presets = {
+            "FFFFFF", "000000", "F1E2DA", "282021", "ECD7C1", "1C1917", "C05E29",
+            "FF6B6B", "4ECDC4", "45B7D1", "96CEB4", "FFD93D", "6C5CE7", "808080"
+        };
+
+        public static readonly DependencyProperty ColorProperty =
+            DependencyProperty.Register("Color", typeof(Color), typeof(ColorPicker),
+                new PropertyMetadata(Colors.White, OnColorChanged));
+
+        public Color Color { get { return (Color)GetValue(ColorProperty); } set { SetValue(ColorProperty, value); } }
+
+        // 仅用户操作触发；ColorRow 打开弹窗时程序化设置 Color 不应写回配置
+        public event EventHandler ColorChanged;
+
+        private FrameworkElement _sv, _hue, _alpha;
+        private Border _svBase, _alphaFill, _preview;
+        private Ellipse _svCursor, _hueCursor, _alphaCursor;
+        private TextBox _hex;
+        private WrapPanel _presets;
+        private double _h, _s = 1.0, _v = 1.0, _a = 1.0;
+        private bool _dragging;
+
+        public override void OnApplyTemplate()
+        {
+            base.OnApplyTemplate();
+            _sv = GetTemplateChild("PART_SV") as FrameworkElement;
+            _hue = GetTemplateChild("PART_Hue") as FrameworkElement;
+            _alpha = GetTemplateChild("PART_Alpha") as FrameworkElement;
+            _svBase = GetTemplateChild("PART_SVBase") as Border;
+            _alphaFill = GetTemplateChild("PART_AlphaFill") as Border;
+            _preview = GetTemplateChild("PART_Preview") as Border;
+            _svCursor = GetTemplateChild("PART_SVCursor") as Ellipse;
+            _hueCursor = GetTemplateChild("PART_HueCursor") as Ellipse;
+            _alphaCursor = GetTemplateChild("PART_AlphaCursor") as Ellipse;
+            _hex = GetTemplateChild("PART_Hex") as TextBox;
+            _presets = GetTemplateChild("PART_Presets") as WrapPanel;
+
+            HookDrag(_sv);
+            HookDrag(_hue);
+            HookDrag(_alpha);
+
+            if (_hex != null)
+            {
+                _hex.LostFocus += delegate { CommitHex(); };
+                _hex.KeyDown += delegate(object s, KeyEventArgs e)
+                {
+                    if (e.Key == Key.Enter) { CommitHex(); Keyboard.ClearFocus(); }
+                };
+            }
+
+            if (_presets != null)
+            {
+                _presets.Children.Clear();
+                foreach (string p in Presets)
+                {
+                    Color c;
+                    if (!TryParse(p, out c)) continue;
+                    string tip = "#" + p;
+                    Border sw = new Border
+                    {
+                        Width = 20,
+                        Height = 20,
+                        CornerRadius = new CornerRadius(3),
+                        Background = new SolidColorBrush(c),
+                        BorderThickness = new Thickness(1),
+                        Margin = new Thickness(0, 0, 4, 4),
+                        Cursor = Cursors.Hand,
+                        ToolTip = tip
+                    };
+                    sw.SetResourceReference(Border.BorderBrushProperty, "LineBrush");
+                    sw.MouseLeftButtonUp += delegate { SetColor(c); };
+                    _presets.Children.Add(sw);
+                }
+            }
+
+            Loaded += delegate { RefreshVisuals(); };
+            RefreshFromColor();
+        }
+
+        private static void OnColorChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        {
+            ((ColorPicker)d).RefreshFromColor();
+        }
+
+        private void RefreshFromColor()
+        {
+            Color c = Color;
+            ColorToHsv(c, out _h, out _s, out _v);
+            _a = c.A / 255.0;
+            RefreshVisuals();
+        }
+
+        private void HookDrag(FrameworkElement el)
+        {
+            if (el == null) return;
+            el.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                _dragging = true;
+                el.CaptureMouse();
+                UpdateFromMouse(el, e.GetPosition(el));
+                e.Handled = true;
+            };
+            el.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (_dragging) UpdateFromMouse(el, e.GetPosition(el));
+            };
+            el.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                _dragging = false;
+                el.ReleaseMouseCapture();
+            };
+        }
+
+        private void UpdateFromMouse(FrameworkElement el, Point p)
+        {
+            double w = el.ActualWidth > 0 ? el.ActualWidth : el.Width;
+            double h = el.ActualHeight > 0 ? el.ActualHeight : el.Height;
+            if (w <= 0 || h <= 0) return;
+            if (el == _sv)
+            {
+                _s = Clamp01(p.X / w);
+                _v = 1.0 - Clamp01(p.Y / h);
+                SetFromHsv();
+            }
+            else if (el == _hue)
+            {
+                _h = Clamp01(p.X / w) * 359.0;
+                SetFromHsv();
+            }
+            else if (el == _alpha)
+            {
+                _a = Clamp01(p.X / w);
+                SetFromHsv();
+            }
+        }
+
+        private void SetFromHsv()
+        {
+            Color = HsvToColor(_h, _s, _v, (byte)Math.Round(_a * 255.0));
+            RaiseChanged();
+        }
+
+        private void SetColor(Color c)
+        {
+            Color = c;
+            RaiseChanged();
+        }
+
+        private void RaiseChanged()
+        {
+            if (ColorChanged != null) ColorChanged(this, EventArgs.Empty);
+        }
+
+        private void CommitHex()
+        {
+            if (_hex == null) return;
+            Color c;
+            if (TryParse(_hex.Text, out c)) SetColor(c);
+            else RefreshVisuals();
+        }
+
+        private void RefreshVisuals()
+        {
+            Color c = Color;
+            if (_svBase != null) _svBase.Background = new SolidColorBrush(HsvToColor(_h, 1, 1, 255));
+            if (_svCursor != null && _sv != null)
+            {
+                double w = _sv.ActualWidth > 0 ? _sv.ActualWidth : _sv.Width;
+                double h = _sv.ActualHeight > 0 ? _sv.ActualHeight : _sv.Height;
+                Canvas.SetLeft(_svCursor, _s * w);
+                Canvas.SetTop(_svCursor, (1 - _v) * h);
+            }
+            if (_hueCursor != null && _hue != null)
+            {
+                double w = _hue.ActualWidth > 0 ? _hue.ActualWidth : _hue.Width;
+                Canvas.SetLeft(_hueCursor, (_h / 359.0) * w);
+            }
+            if (_alphaCursor != null && _alpha != null)
+            {
+                double w = _alpha.ActualWidth > 0 ? _alpha.ActualWidth : _alpha.Width;
+                Canvas.SetLeft(_alphaCursor, _a * w);
+            }
+            if (_alphaFill != null)
+            {
+                LinearGradientBrush g = new LinearGradientBrush();
+                g.StartPoint = new Point(0, 0.5);
+                g.EndPoint = new Point(1, 0.5);
+                g.GradientStops.Add(new GradientStop(Color.FromArgb(0, c.R, c.G, c.B), 0));
+                g.GradientStops.Add(new GradientStop(Color.FromArgb(255, c.R, c.G, c.B), 1));
+                _alphaFill.Background = g;
+            }
+            if (_preview != null) _preview.Background = new SolidColorBrush(c);
+            if (_hex != null && !_hex.IsFocused) _hex.Text = ToText(c);
+        }
+
+        internal static string ToText(Color c)
+        {
+            if (c.A == 255) return c.R.ToString("X2") + c.G.ToString("X2") + c.B.ToString("X2");
+            return "rgba(" + c.R + "," + c.G + "," + c.B + "," + c.A + ")";
+        }
+
+        internal static bool TryParse(string s, out Color c)
+        {
+            c = default(Color);
+            if (string.IsNullOrEmpty(s)) return false;
+            s = s.Trim();
+            try
+            {
+                if (s.StartsWith("rgba", StringComparison.OrdinalIgnoreCase))
+                {
+                    int l = s.IndexOf('(');
+                    if (l < 0) return false;
+                    string[] p = s.Substring(l + 1).TrimEnd(')').Split(',');
+                    if (p.Length < 4) return false;
+                    c = Color.FromArgb(byte.Parse(p[3].Trim()), byte.Parse(p[0].Trim()),
+                                       byte.Parse(p[1].Trim()), byte.Parse(p[2].Trim()));
+                    return true;
+                }
+                if (!s.StartsWith("#")) s = "#" + s;
+                c = (Color)ColorConverter.ConvertFromString(s);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static double Clamp01(double v)
+        {
+            return v < 0 ? 0 : (v > 1 ? 1 : v);
+        }
+
+        private static void ColorToHsv(Color c, out double h, out double s, out double v)
+        {
+            double r = c.R / 255.0, g = c.G / 255.0, b = c.B / 255.0;
+            double max = Math.Max(r, Math.Max(g, b));
+            double min = Math.Min(r, Math.Min(g, b));
+            double d = max - min;
+            v = max;
+            s = max <= 0 ? 0 : d / max;
+            if (d <= 0) h = 0;
+            else if (max == r) h = 60 * (((g - b) / d) % 6);
+            else if (max == g) h = 60 * ((b - r) / d + 2);
+            else h = 60 * ((r - g) / d + 4);
+            if (h < 0) h += 360;
+        }
+
+        private static Color HsvToColor(double h, double s, double v, byte a)
+        {
+            double c2 = v * s;
+            double x = c2 * (1 - Math.Abs((h / 60.0) % 2 - 1));
+            double m = v - c2;
+            double r = 0, g = 0, b = 0;
+            if (h < 60) { r = c2; g = x; }
+            else if (h < 120) { r = x; g = c2; }
+            else if (h < 180) { g = c2; b = x; }
+            else if (h < 240) { g = x; b = c2; }
+            else if (h < 300) { r = x; b = c2; }
+            else { r = c2; b = x; }
+            return Color.FromArgb(a,
+                (byte)Math.Round((r + m) * 255),
+                (byte)Math.Round((g + m) * 255),
+                (byte)Math.Round((b + m) * 255));
+        }
+    }
+
     // 颜色行：标签 + 色块 + 可编辑 hex/rgba 文本
     public class ColorRow : Control
     {
@@ -174,6 +445,9 @@ namespace HoverExplorer.Wpf
         // 由绑定层注入：点击吸管按钮时调用，取色结果写回本行 Text
         public Action<string> PickColor { get { return (Action<string>)GetValue(PickColorProperty); } set { SetValue(PickColorProperty, value); } }
 
+        private Popup _popup;
+        private ColorPicker _picker;
+
         public ColorRow()
         {
             UpdateBrush();
@@ -189,6 +463,31 @@ namespace HoverExplorer.Wpf
                 string hex = ScreenColorPicker.Pick();
                 if (!string.IsNullOrEmpty(hex)) PickColor(hex);
             };
+
+            _popup = GetTemplateChild("PART_Popup") as Popup;
+            _picker = GetTemplateChild("PART_ColorPicker") as ColorPicker;
+            var sw = GetTemplateChild("PART_Swatch") as System.Windows.Controls.Border;
+            if (sw != null) sw.MouseLeftButtonUp += delegate
+            {
+                if (_popup == null || _picker == null) return;
+                Color cur;
+                if (!TryParse(Text, out cur))
+                {
+                    SolidColorBrush sb = Brush as SolidColorBrush;
+                    cur = sb != null ? sb.Color : Colors.White;
+                }
+                // 先设色再挂事件：打开弹窗时的程序化赋值不能写回配置
+                _picker.ColorChanged -= OnPickerChanged;
+                _picker.Color = cur;
+                _picker.ColorChanged += OnPickerChanged;
+                _popup.PlacementTarget = sw;
+                _popup.IsOpen = true;
+            };
+        }
+
+        private void OnPickerChanged(object sender, EventArgs e)
+        {
+            Text = ColorPicker.ToText(((ColorPicker)sender).Color);
         }
 
         private static void OnTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -240,8 +539,8 @@ namespace HoverExplorer.Wpf
             if (h != null) h();
         }
 
-        internal static readonly string[] Keys = { "header", "title", "subtitle", "item", "code", "chip", "meta", "source" };
-        internal static readonly string[] Names = { "表头", "标题", "副标题", "正文", "代码", "徽标", "元信息", "来源" };
+        internal static readonly string[] Keys = { "header", "title", "subtitle", "item", "code", "chip", "meta", "source", "hint" };
+        internal static readonly string[] Names = { "表头", "标题", "副标题", "正文", "代码", "徽标", "元信息", "来源", "提示" };
         internal static string NameOf(string key)
         {
             for (int i = 0; i < Keys.Length; i++) if (Keys[i] == key) return Names[i];
@@ -258,6 +557,7 @@ namespace HoverExplorer.Wpf
                 case "chip": return Config.ListChipFontName;
                 case "meta": return Config.ListMetaFontName;
                 case "source": return Config.ListSourceFontName;
+                case "hint": return Config.ListHintFontName;
                 default: return Config.ListItemFontName;
             }
         }
@@ -272,6 +572,7 @@ namespace HoverExplorer.Wpf
                 case "chip": return Config.ListChipFontSize;
                 case "meta": return Config.ListMetaFontSize;
                 case "source": return Config.ListSourceFontSize;
+                case "hint": return Config.ListHintFontSize;
                 default: return Config.ListItemFontSize;
             }
         }
@@ -286,6 +587,7 @@ namespace HoverExplorer.Wpf
                 case "chip": Config.ListChipFontName = name; Config.ListChipFontSize = size; break;
                 case "meta": Config.ListMetaFontName = name; Config.ListMetaFontSize = size; break;
                 case "source": Config.ListSourceFontName = name; Config.ListSourceFontSize = size; break;
+                case "hint": Config.ListHintFontName = name; Config.ListHintFontSize = size; break;
                 default: Config.ListItemFontName = name; Config.ListItemFontSize = size; break;
             }
         }
@@ -302,6 +604,7 @@ namespace HoverExplorer.Wpf
             {
                 case "subtitle": case "code": case "chip": return Math.Max(6.5f, b - 1f);
                 case "meta": case "source": return Math.Max(6.5f, b - 2f);
+                case "hint": return Math.Max(7f, b - 1f);
                 default: return b;
             }
         }
@@ -454,16 +757,20 @@ namespace HoverExplorer.Wpf
     public class AppearanceTable : UserControl
     {
         // 表格行：颜色键 / 字体分区 / 项目名 / 副说明
-        private static readonly string[] RowColor = { "", "", "bg", "zb", "fg", "mu", "hv", "sel", "selfg", "bar", "drop", "ac", "acfg", "bd", "sb", "hdbg", "btnhv", "", "" };
-        private static readonly string[] RowFont = { "ui", "", "", "", "title", "meta", "", "", "item", "", "", "", "", "", "", "", "", "header", "subtitle" };
-        private static readonly string[] RowName = { "界面字体", "", "行背景(奇)", "斑马(偶)", "名称文字", "大小/数量", "悬停高亮", "选中背景", "选中文字", "大小背景条", "拖拽放置", "排序按钮底", "排序按钮字", "边框分隔线", "滚动条", "表头底色", "按钮悬停", "表头", "信息栏" };
-        private static readonly string[] RowI18n = { "font_ui", "", "pal_lbl_bg", "pal_lbl_zb", "pal_lbl_fg", "pal_lbl_mu", "pal_lbl_hv", "pal_lbl_sel", "pal_lbl_selfg", "pal_lbl_bar", "pal_lbl_drop", "pal_lbl_ac", "pal_lbl_acfg", "pal_lbl_bd", "pal_lbl_sb", "pal_lbl_hdbg", "pal_lbl_btnhv", "font_header", "font_subtitle" };
-        private static readonly string[] RowSub = { "全局默认:列表、表头、信息栏统一使用", "", "bg", "zb", "fg", "mu", "hv", "sel", "selfg", "bar", "drop", "ac", "acfg", "bd", "sb", "hdbg", "btnhv", "列表标题行", "底部/副标题信息" };
-        // 副说明的 i18n 键：只有前两项与最后两项是需翻译文案，中间是 key 名
-        private static readonly string[] RowSubI18n = { "ui_font_desc", "", null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, "font_header_desc", "font_subtitle_desc" };
+        // 只保留有对应视觉元素的 key：bg/zb/fg/mu/hv/sel/selfg/hint/hintbg/hintmeta/bar/bd
+        // （drop/ac/acfg/sb/hdbg/canvas 已无视觉元素，展示出来只是无效项目）
+        // 顺序：先整体（界面字体→表头→底色→文字→分隔线，按面板上到下），再局部（交互状态→提示）
+        private static readonly string[] RowColor = { "", "", "bg", "zb", "fg", "mu", "bar", "bd", "hv", "sel", "selfg", "hint", "hintmeta", "hintbg" };
+        // “名称文字”的字体同时作用于列表名称文字（title + item）；无实际界面的 subtitle 已移除
+        private static readonly string[] RowFont = { "ui", "header", "", "", "title", "meta", "", "", "", "", "", "hint", "", "" };
+        private static readonly string[] RowName = { "界面字体", "表头", "行背景(奇)", "斑马(偶)", "名称文字", "大小/数量", "大小背景条", "边框分隔线", "悬停高亮", "选中背景", "选中文字", "提示文字(标题)", "提示元信息", "提示背景" };
+        private static readonly string[] RowI18n = { "font_ui", "font_header", "pal_lbl_bg", "pal_lbl_zb", "pal_lbl_fg", "pal_lbl_mu", "pal_lbl_bar", "pal_lbl_bd", "pal_lbl_hv", "pal_lbl_sel", "pal_lbl_selfg", "pal_lbl_hint", "pal_lbl_hintmeta", "pal_lbl_hintbg" };
+        private static readonly string[] RowSub = { "全局默认:列表、表头、信息栏统一使用", "列表标题行", "bg", "zb", "fg", "mu", "bar", "bd", "hv", "sel", "selfg", "hint", "hintmeta", "hintbg" };
+        // 副说明的 i18n 键：只有整体字体项需翻译文案，其余是 key 名
+        private static readonly string[] RowSubI18n = { "ui_font_desc", "font_header_desc", null, null, null, null, null, null, null, null, null, null, null, null };
 
         private readonly Dictionary<string, ComboBox> _fonts = new Dictionary<string, ComboBox>();
-        private readonly Dictionary<string, ComboBox> _sizes = new Dictionary<string, ComboBox>();
+        private readonly Dictionary<string, Stepper> _sizes = new Dictionary<string, Stepper>();
         private readonly List<string> _famList = new List<string>();
         private bool _loading;
 
@@ -473,10 +780,11 @@ namespace HoverExplorer.Wpf
 
             var root = new Grid { Margin = new Thickness(12, 6, 12, 10) };
             // 比例列：随内容区宽度自适应，避免固定 630 DIP 在窄窗口/高缩放下被裁切
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.20, GridUnitType.Star) });
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.90, GridUnitType.Star) });
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.10, GridUnitType.Star) });
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.10, GridUnitType.Star) });
+            // 项目/字体两列等权星宽：窗口拉伸时均匀变宽；颜色/字号固定，字体列紧挨颜色列
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(118) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(112) });
             int row = 0;
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             AddCell(root, 0, 0, I18n.T("col_item"), true, "col_item");
@@ -525,7 +833,7 @@ namespace HoverExplorer.Wpf
                 }
                 else
                 {
-                    AddCell(root, r, 1, i == 0 ? "—" : "— " + I18n.T("no_own_color"), false, i == 0 ? null : "no_own_color");
+                    AddCell(root, r, 1, "—", false);
                 }
 
                 string part = RowFont[i];
@@ -536,7 +844,7 @@ namespace HoverExplorer.Wpf
                     fc.VerticalAlignment = VerticalAlignment.Center;
                     root.Children.Add(fc);
                     _fonts[part] = fc;
-                    var sc = MakeSizeCombo(part);
+                    var sc = MakeSizeStepper(part);
                     Grid.SetRow(sc, r); Grid.SetColumn(sc, 3);
                     sc.VerticalAlignment = VerticalAlignment.Center;
                     root.Children.Add(sc);
@@ -599,27 +907,47 @@ namespace HoverExplorer.Wpf
                 float sz = Config.IsFontOverridden(key) ? ListFontParts.FontSizeOf(key) : Config.UiScaledSize(key);
                 ListFontParts.Set(key, cb.SelectedItem.ToString(), sz);
                 Config.SetFontOverridden(key, true);
+                // "名称文字"同时覆盖列表行名称文字（item）
+                if (key == "title")
+                {
+                    ListFontParts.Set("item", cb.SelectedItem.ToString(), sz);
+                    Config.SetFontOverridden("item", true);
+                }
                 Commit();
             };
             return cb;
         }
 
-        private ComboBox MakeSizeCombo(string part)
+        private Stepper MakeSizeStepper(string part)
         {
-            var cb = new ComboBox { Margin = new Thickness(2, 3, 4, 3), FontSize = 11 };
-            for (int n = 6; n <= 24; n++) cb.Items.Add(n.ToString());
-            cb.Tag = part;
-            cb.SelectionChanged += delegate
+            var st = new Stepper
             {
-                if (_loading || cb.SelectedIndex < 0) return;
-                string key = (string)cb.Tag;
-                if (key == "ui") { Config.UiFontSize = Convert.ToSingle(cb.SelectedItem); Commit(); return; }
-                string nm = Config.IsFontOverridden(key) ? ListFontParts.FontNameOf(key) : Config.UiFontName;
-                ListFontParts.Set(key, nm, Convert.ToSingle(cb.SelectedItem));
-                Config.SetFontOverridden(key, true);
-                Commit();
+                Tag = part,
+                Margin = new Thickness(2, 3, 4, 3),
+                Min = 6,
+                Max = 24,
+                Step = 1,
+                Width = 104,
+                HorizontalAlignment = HorizontalAlignment.Left
             };
-            return cb;
+            DependencyPropertyDescriptor.FromProperty(Stepper.ValueProperty, typeof(Stepper))
+                .AddValueChanged(st, delegate
+                {
+                    if (_loading) return;
+                    string key = (string)st.Tag;
+                    float sz = Convert.ToSingle(st.Value);
+                    if (key == "ui") { Config.UiFontSize = sz; Commit(); return; }
+                    string nm = Config.IsFontOverridden(key) ? ListFontParts.FontNameOf(key) : Config.UiFontName;
+                    ListFontParts.Set(key, nm, sz);
+                    Config.SetFontOverridden(key, true);
+                    if (key == "title")
+                    {
+                        ListFontParts.Set("item", nm, sz);
+                        Config.SetFontOverridden("item", true);
+                    }
+                    Commit();
+                });
+            return st;
         }
 
         private void Commit()
@@ -643,9 +971,7 @@ namespace HoverExplorer.Wpf
                 foreach (var kv in _sizes)
                 {
                     float sz = kv.Key == "ui" ? Config.UiFontSize : ListFontParts.EffectiveSize(kv.Key);
-                    string s = ((int)Math.Round(sz)).ToString();
-                    if (!kv.Value.Items.Contains(s)) kv.Value.Items.Insert(0, s);
-                    kv.Value.SelectedItem = s;
+                    kv.Value.Value = Math.Round(sz);
                 }
             }
             finally { _loading = false; }

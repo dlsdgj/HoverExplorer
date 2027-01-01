@@ -275,6 +275,7 @@ namespace HoverExplorer
         private readonly Label _badge;
         private readonly Label _spec;
         private readonly MediaPreview.SeekBar _prog;
+        private MediaPreview.SpeedRuler _speedRuler;
         private readonly Timer _tick;
 
         private readonly Queue<Bitmap> _frames = new Queue<Bitmap>();
@@ -293,6 +294,8 @@ namespace HoverExplorer
         private volatile bool _frameReady;     // 后台线程：已有帧进队
         private volatile bool _sizeReady;      // 后台线程：探测信息就绪（宽高/帧率）
         private volatile bool _failFlag;       // 后台线程：这条流解不出画面
+        private volatile bool _naturalEof;     // 后台线程：ffmpeg 输出流自然播完（非暂停/seek 杀进程）
+        private bool _endedRaised;             // UI 线程：播放结束事件已抛
         private bool _firstFrameRaised;        // UI 线程：首帧事件已抛
         private bool _failedRaised;            // UI 线程：失败事件已抛
         private volatile bool _disposed;
@@ -315,8 +318,18 @@ namespace HoverExplorer
         internal event Action FirstFrameReady;
         /// <summary>拿到真实宽高（预览窗按宽高比校正）</summary>
         internal event Action<int, int> VideoSizeKnown;
+
+        /// <summary>当前画面宽高（供预览窗计算视频实际显示区域）</summary>
+        internal void VideoSize(out int w, out int h)
+        {
+            var img = _pb != null ? _pb.Image : null;
+            if (img != null) { w = img.Width; h = img.Height; }
+            else { w = 0; h = 0; }
+        }
         /// <summary>完全解不出画面（调用方回退缩略图）</summary>
         internal event Action Failed;
+        /// <summary>自然播完（输出流结束且已显示的帧全部消费完）</summary>
+        internal event Action Ended;
 
         // 事件一律在 UI 线程抛（由 _tick 定时器统一转交）。
         // 后台线程（ffmpeg 读帧/探测）只置标志位——它们若直接改 WinForms 控件
@@ -349,7 +362,7 @@ namespace HoverExplorer
             Controls.Add(_badge);
             _badge.BringToFront();
 
-            var bar = new Panel { Dock = DockStyle.Bottom, Height = 30, BackColor = MediaPreview.MBg };
+            var bar = new Panel { Dock = DockStyle.Bottom, Height = 30, BackColor = MediaPreview.MBg, Tag = "mbar" };   // mbar=全屏时隐藏的媒体控制条
             _btn = new Button
             {
                 Text = "❚❚",
@@ -390,10 +403,10 @@ namespace HoverExplorer
             Controls.Add(_spec);
             _spec.BringToFront();   // 压在画面上层；不参与 Dock，不影响布局
             // 倍速刻度尺：常显方点刻度，改的是"消费帧率"，ffmpeg 进程不用重启
-            var ruler = new MediaPreview.SpeedRuler { Dock = DockStyle.Bottom, Visible = Config.VideoSpeedToggle };
-            ruler.PreviewSpeed += delegate(double r) { _speed = r; ApplySpeedToAudio(); };
-            ruler.CommitSpeed += delegate(double r) { _speed = r; ApplySpeedToAudio(); };
-            ruler.RestoreSpeed += delegate { _speed = ruler.Committed; ApplySpeedToAudio(); };
+            _speedRuler = new MediaPreview.SpeedRuler { Dock = DockStyle.Bottom, Visible = Config.VideoSpeedToggle, Tag = "mbar" };
+            _speedRuler.PreviewSpeed += delegate(double r) { _speed = r; ApplySpeedToAudio(); };
+            _speedRuler.CommitSpeed += delegate(double r) { _speed = r; ApplySpeedToAudio(); };
+            _speedRuler.RestoreSpeed += delegate { _speed = _speedRuler.Committed; ApplySpeedToAudio(); };
             var cls = MediaPreview.CloseButton(this);
             // 静音键：跟随默认静音配置初始化（与 MediaElement 路径一致），点喇叭键随时开关
             _audioOn = !Config.PreviewMuted;
@@ -425,7 +438,11 @@ namespace HoverExplorer
             markBtn.FlatAppearance.BorderSize = 0;
             markBtn.FlatAppearance.MouseOverBackColor = MediaPreview.MHv;
             markBtn.FlatAppearance.MouseDownBackColor = MediaPreview.MHv;
-            markBtn.Click += delegate { CullTray.Toggle(_path); };
+            Tips.Set(markBtn, "加入/移出筛选架（右上角浮窗）");
+            Action updateMark = delegate { markBtn.Text = CullTray.Contains(_path) ? "✓" : "＋"; };
+            markBtn.Click += delegate { CullTray.Toggle(_path); updateMark(); };
+            updateMark();
+
             // bar：[播放][静音][标记][进度][时间][关闭]
             bar.Controls.Add(_muteBtn);
             bar.Controls.Add(markBtn);
@@ -433,12 +450,13 @@ namespace HoverExplorer
             bar.Controls.Add(_btn);
             bar.Controls.Add(_lbl);
             bar.Controls.Add(cls);
-            Controls.Add(ruler);
+            Controls.Add(_speedRuler);
             Controls.Add(bar);
-            if (!Config.VideoSpeedToggle) ruler.Hide();
+            if (!Config.VideoSpeedToggle) _speedRuler.Hide();
 
-            // 画面点击=播放/暂停；已移除长按最高倍速，倍速统一由底部刻度尺控制。
-            _pb.Click += delegate { TogglePlay(); };
+            // 画面点击=播放/暂停（画面放大后的拖动平移不算点击）；已移除长按最高倍速，倍速统一由底部刻度尺控制。
+            _pb.Click += delegate { if (_vidDragMoved) { _vidDragMoved = false; return; } TogglePlay(); };
+            BindVidZoom();
 
             _btn.Click += delegate { TogglePlay(); };
             _prog.Seek += delegate(double ratio) { SeekTo(ratio); };
@@ -464,6 +482,22 @@ namespace HoverExplorer
                 // 设置里切换信息栏开关时即时同步左上角规格角标
                 if (_spec != null && _spec.Text.Length > 0) _spec.Visible = !Config.PreviewInfoBar;
                 PumpFrames();
+                // 自然播完：ffmpeg 输出流已结束且队列里的帧都显示完了 → 置暂停态并抛 Ended
+                if (_naturalEof && !_paused && !_oneShot && !_disposed)
+                {
+                    int pending;
+                    lock (_frameLock) { pending = _frames.Count; }
+                    if (pending == 0)
+                    {
+                        _naturalEof = false;
+                        _paused = true;
+                        _btn.Text = "▶";
+                        if (_info != null && _info.DurationSec > 0) _pos = _info.DurationSec;
+                        try { if (_audioOn && _audio != null) _audio.Pause(); } catch { }
+                        UpdateTime();
+                        RaiseEndedUi();
+                    }
+                }
                 UpdateTime();
             };
             _tick.Start();
@@ -471,6 +505,140 @@ namespace HoverExplorer
             var worker = new Thread(Worker);
             worker.IsBackground = true;
             worker.Start();
+        }
+
+        // ===== 画面缩放/平移（兜底解码路径；与图片预览同语义：滚轮在画面上=以光标为锚点缩放，放大后左键拖动平移）=====
+        private double _vz = 1.0;
+        private float _vpx, _vpy;         // 显示矩形中心相对适配矩形中心的偏移（px）
+        private Point? _vidDragStart;
+        private PointF _vidDragPan;
+        private bool _vidDragMoved;
+
+        internal bool VidZoomed { get { return _vz > 1.001; } }
+
+        // 画面在 _pb 内的适配矩形（zoom=1，与 SizeMode=Zoom 的居中等比一致）
+        private RectangleF VidFitRect()
+        {
+            var img = _pb != null ? _pb.Image : null;
+            if (img == null || _pb == null || _pb.IsDisposed) return RectangleF.Empty;
+            int w = _pb.ClientSize.Width, h = _pb.ClientSize.Height;
+            if (w <= 0 || h <= 0) return RectangleF.Empty;
+            double s = Math.Min((double)w / img.Width, (double)h / img.Height);
+            float fw = (float)(img.Width * s), fh = (float)(img.Height * s);
+            return new RectangleF((w - fw) / 2f, (h - fh) / 2f, fw, fh);
+        }
+
+        private RectangleF VidDispRect(RectangleF fit)
+        {
+            double w = fit.Width * _vz, h = fit.Height * _vz;
+            double cx = fit.Left + fit.Width / 2f + _vpx, cy = fit.Top + fit.Height / 2f + _vpy;
+            return new RectangleF((float)(cx - w / 2), (float)(cy - h / 2), (float)w, (float)h);
+        }
+
+        internal bool VidContains(Point screenPt)
+        {
+            if (_pb == null || _pb.IsDisposed || _pb.Image == null) return false;
+            var disp = VidDispRect(VidFitRect());
+            if (disp.Width <= 0) return false;
+            return disp.Contains(_pb.PointToClient(screenPt));
+        }
+
+        internal void VidZoomAt(Point screenPt, int delta)
+        {
+            if (_pb == null || _pb.IsDisposed || _pb.Image == null) return;
+            var mp = _pb.PointToClient(screenPt);
+            var fit = VidFitRect();
+            if (fit.Width <= 0) return;
+            var disp = VidDispRect(fit);
+            double ix = (mp.X - disp.Left) / _vz, iy = (mp.Y - disp.Top) / _vz;
+            double z = Math.Max(1.0, Math.Min(8.0, _vz * (delta > 0 ? 1.25 : 0.8)));
+            double w2 = fit.Width * z, h2 = fit.Height * z;
+            double left2 = mp.X - ix * z, top2 = mp.Y - iy * z;
+            _vpx = (float)(left2 + w2 / 2 - (fit.Left + fit.Width / 2));
+            _vpy = (float)(top2 + h2 / 2 - (fit.Top + fit.Height / 2));
+            _vz = z;
+            VidClampPan(fit);
+            if (_vz <= 1.001) { VidReset(); return; }
+            if (_pb.SizeMode != PictureBoxSizeMode.Normal) _pb.SizeMode = PictureBoxSizeMode.Normal;
+            _pb.Invalidate();
+        }
+
+        private void VidClampPan(RectangleF fit)
+        {
+            var disp = VidDispRect(fit);
+            double loX = fit.Left - (disp.Width - fit.Width), hiX = fit.Left;
+            double loY = fit.Top - (disp.Height - fit.Height), hiY = fit.Top;
+            double nl = Math.Max(loX, Math.Min(hiX, disp.Left));
+            double nt = Math.Max(loY, Math.Min(hiY, disp.Top));
+            _vpx += (float)(nl - disp.Left);
+            _vpy += (float)(nt - disp.Top);
+        }
+
+        private void VidReset()
+        {
+            _vz = 1.0; _vpx = 0; _vpy = 0;
+            if (_pb != null && !_pb.IsDisposed)
+            {
+                if (_pb.SizeMode != PictureBoxSizeMode.Zoom) _pb.SizeMode = PictureBoxSizeMode.Zoom;
+                _pb.Cursor = Cursors.Default;
+                _pb.Invalidate();
+            }
+        }
+
+        // Normal 模式下 PictureBox 把原图画在 (0,0)：先铺黑底盖掉，再画缩放结果
+        private void VidPaintZoom(object s, PaintEventArgs e)
+        {
+            if (_vz <= 1.001 || _pb == null || _pb.IsDisposed || _pb.Image == null) return;
+            var fit = VidFitRect();
+            if (fit.Width <= 0) return;
+            var disp = VidDispRect(fit);
+            using (var b = new SolidBrush(BackColor)) e.Graphics.FillRectangle(b, e.ClipRectangle);
+            e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            e.Graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            e.Graphics.DrawImage(_pb.Image, disp);
+        }
+
+        // 滚轮/拖动接线（wheel 由 PreviewForm.VideoWheel 分流进入）
+        private void BindVidZoom()
+        {
+            _pb.Paint += VidPaintZoom;
+            _pb.MouseDown += (s, e) =>
+            {
+                if (e.Button != MouseButtons.Left || _vz <= 1.001) return;
+                _vidDragStart = e.Location;
+                _vidDragPan = new PointF(_vpx, _vpy);
+                _vidDragMoved = false;
+                _pb.Cursor = Cursors.SizeAll;
+            };
+            _pb.MouseMove += (s, e) =>
+            {
+                if (_pb.IsDisposed) return;
+                if (_vidDragStart.HasValue && e.Button == MouseButtons.Left)
+                {
+                    var fit = VidFitRect();
+                    if (fit.Width <= 0) return;
+                    if (!_vidDragMoved && Math.Abs(e.X - _vidDragStart.Value.X) + Math.Abs(e.Y - _vidDragStart.Value.Y) < 3) return;
+                    _vidDragMoved = true;
+                    _vpx = _vidDragPan.X + (e.X - _vidDragStart.Value.X);
+                    _vpy = _vidDragPan.Y + (e.Y - _vidDragStart.Value.Y);
+                    VidClampPan(fit);
+                    _pb.Invalidate();
+                    return;
+                }
+                var cur = _vz > 1.001 ? Cursors.SizeAll : Cursors.Default;
+                if (_pb.Cursor != cur) _pb.Cursor = cur;
+            };
+            _pb.MouseUp += (s, e) =>
+            {
+                _vidDragStart = null;
+                var cur = _vz > 1.001 ? Cursors.SizeAll : Cursors.Default;
+                if (!_pb.IsDisposed && _pb.Cursor != cur) _pb.Cursor = cur;
+            };
+            _pb.MouseLeave += (s, e) =>
+            {
+                _vidDragStart = null;
+                if (!_pb.IsDisposed && _pb.Cursor != Cursors.Default) _pb.Cursor = Cursors.Default;
+            };
         }
 
         // 填左上角规格角标（只在 UI 线程的 _tick 里调用）。帧率能整就整（25fps），
@@ -520,6 +688,8 @@ namespace HoverExplorer
         {
             KillStream();
             _oneShot = oneShot;
+            _naturalEof = false;
+            _endedRaised = false;
             if (_exe == null) return;
             try
             {
@@ -662,6 +832,10 @@ namespace HoverExplorer
             {
                 try { outBuf.Dispose(); } catch { }
                 _running = false;
+                // 仍是当前流（不是被 KillStream 换掉/暂停杀掉）→ 自然播到结尾
+                bool active;
+                lock (_procLock) { active = ReferenceEquals(_proc, p); }
+                if (active) _naturalEof = true;
             }
         }
 
@@ -759,7 +933,7 @@ namespace HoverExplorer
             if (_paused)
             {
                 // 播完再点 = 从头
-                if (_info != null && _info.DurationSec > 0 && _pos >= _info.DurationSec - 0.15) _pos = 0;
+                if (_info != null && _info.DurationSec > 0 && _pos >= _info.DurationSec - 0.15) { _pos = 0; }
                 _paused = false;
                 _btn.Text = "❚❚";
                 StartStream(_pos, false);
@@ -805,6 +979,23 @@ namespace HoverExplorer
             if (_audioOpening) return;
             if (_info == null || !_info.HasAudio) { _audioOn = false; _muteBtn.Text = "🔇"; return; }
             OpenAudioAsync();
+        }
+
+        // 视频预览固定键动作：供 MediaPreview 统一分发（按键不直接碰私有字段）
+        internal double Speed { get { return _speed; } }
+        internal void KeyTogglePlay() { TogglePlay(); }
+        internal void KeyToggleAudio() { ToggleAudio(); }
+        internal void KeySeekSeconds(double delta)
+        {
+            if (_info == null || _info.DurationSec <= 0) return;
+            double target = Math.Max(0.0, Math.Min(_info.DurationSec, _pos + delta));
+            SeekTo(target / _info.DurationSec);
+        }
+        internal void KeySetSpeed(double ratio)
+        {
+            _speed = Math.Max(0.25, Math.Min(8.0, ratio));
+            if (_speedRuler != null) _speedRuler.SetCommitted(_speed);
+            ApplySpeedToAudio();
         }
 
         // 后台起音频会话（构造含 waveOut+起 ffmpeg 进程）；成功后 UI 线程对齐到视频当前位置
@@ -883,6 +1074,28 @@ namespace HoverExplorer
                 try { p.Close(); } catch { }
                 try { p.Dispose(); } catch { }
             }
+        }
+
+        // 结束事件：只在 UI 线程抛（与 Failed 同约定）
+        private void RaiseEndedUi()
+        {
+            if (_disposed || _endedRaised) return;
+            _endedRaised = true;
+            var h = Ended;
+            if (h == null) return;
+            try { h(); } catch { }
+        }
+
+        // 播放结束后选择"循环播放"：从头重新起流（与暂停后再点播放同路径）
+        internal void RestartFromStart()
+        {
+            if (_disposed) return;
+            _pos = 0;
+            _paused = false;
+            _btn.Text = "❚❚";
+            StartStream(0, false);
+            UpdateTime();
+            if (_audioOn && _audio != null && _audio.IsLoaded) SyncAudioToVideo();
         }
 
         // 失败事件：只在 UI 线程抛（后台线程只置 _failFlag）
