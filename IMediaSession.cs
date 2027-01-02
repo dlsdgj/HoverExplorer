@@ -24,6 +24,8 @@ namespace HoverExplorer
         int NaturalHeight { get; }
         TimeSpan Position { get; }
         double SpeedRatio { get; set; }
+        // 音量 0-1：滚轮调音量与音量条用（三种会话各自实现；不可用时静默钳制）
+        double Volume { get; set; }
         void Play();
         void Pause();
         void Toggle();

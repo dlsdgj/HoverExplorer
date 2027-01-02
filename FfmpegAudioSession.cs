@@ -28,6 +28,8 @@ namespace HoverExplorer
         private static extern int waveOutPause(IntPtr hWaveOut);
         [DllImport("winmm.dll")]
         private static extern int waveOutRestart(IntPtr hWaveOut);
+        [DllImport("winmm.dll")]
+        private static extern int waveOutSetVolume(IntPtr hWaveOut, uint dwVolume);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct WAVEFORMATEX
@@ -67,6 +69,7 @@ namespace HoverExplorer
 
         private string _path;
         private double _speed = 1.0;
+        private double _volume = 1.0;
         private TimeSpan _duration;
         private bool _opened, _failed, _playing, _endedFired, _closed;
         private volatile bool _paused;
@@ -165,7 +168,16 @@ namespace HoverExplorer
                 cbSize = 0
             };
             if (waveOutOpen(out _waveHandle, WAVE_MAPPER, ref fmt, IntPtr.Zero, IntPtr.Zero, 0) != 0)
+            {
+                _waveHandle = IntPtr.Zero;
                 return false;
+            }
+            if (_volume < 1.0)
+            {
+                // 每声道 0-0xFFFF（低 16 位=左，高 16 位=右）
+                ushort v = (ushort)Math.Round(_volume * 0xFFFF);
+                waveOutSetVolume(_waveHandle, (uint)(v | (v << 16)));
+            }
             _bufs = new byte[BUF_COUNT][];
             _bufPins = new GCHandle[BUF_COUNT];
             _hdrPtrs = new IntPtr[BUF_COUNT];
@@ -358,6 +370,23 @@ namespace HoverExplorer
         }
 
         public void Toggle() { if (IsPlaying) Pause(); else Play(); }
+
+        // 音量 0-1：waveOutSetVolume 每声道 0-0xFFFF；句柄未建时先记值，waveOutOpen 后补设
+        public double Volume
+        {
+            get { return _volume; }
+            set
+            {
+                if (value < 0) value = 0;
+                if (value > 1) value = 1;
+                _volume = value;
+                if (_waveHandle != IntPtr.Zero)
+                {
+                    ushort v = (ushort)Math.Round(value * 0xFFFF);
+                    try { waveOutSetVolume(_waveHandle, (uint)(v | (v << 16))); } catch { }
+                }
+            }
+        }
 
         public double SpeedRatio
         {

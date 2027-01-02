@@ -313,6 +313,8 @@ namespace HoverExplorer
         private double _audioPendingSpeed = double.NaN;
         private Timer _audioSpeedDebounce;
         private readonly Button _muteBtn;
+        private Button _abBtn;
+        private double? _abA, _abB;   // AB 循环区间（秒）；_abB 有值 = 循环进行中
 
         /// <summary>首帧就绪（可用于让缩略图让位）</summary>
         internal event Action FirstFrameReady;
@@ -442,14 +444,37 @@ namespace HoverExplorer
             Action updateMark = delegate { markBtn.Text = CullTray.Contains(_path) ? "✓" : "＋"; };
             markBtn.Click += delegate { CullTray.Toggle(_path); updateMark(); };
             updateMark();
+            // AB 循环按钮：三态循环 — 关闭 → 标记 A 点 → 标记 B 点并循环 A↔B → 取消（右键也可取消）
+            _abBtn = new Button
+            {
+                Text = "AB",
+                Width = 32,
+                Dock = DockStyle.Left,
+                FlatStyle = FlatStyle.Flat,
+                ForeColor = MediaPreview.MFg,
+                BackColor = MediaPreview.MBg,
+                Font = new Font("Microsoft YaHei", 8)
+            };
+            _abBtn.FlatAppearance.BorderSize = 0;
+            _abBtn.FlatAppearance.MouseOverBackColor = MediaPreview.MHv;
+            _abBtn.FlatAppearance.MouseDownBackColor = MediaPreview.MHv;
+            _abBtn.Click += delegate { ToggleAbLoop(); };
+            _abBtn.MouseUp += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Right || !_abA.HasValue) return;
+                _abA = null; _abB = null;
+                UpdateAbUi();
+            };
 
-            // bar：[播放][静音][标记][进度][时间][关闭]
+            // bar：[播放][静音][标记][AB][进度][时间][关闭]
             bar.Controls.Add(_muteBtn);
             bar.Controls.Add(markBtn);
+            bar.Controls.Add(_abBtn);
             bar.Controls.Add(_prog);
             bar.Controls.Add(_btn);
             bar.Controls.Add(_lbl);
             bar.Controls.Add(cls);
+            UpdateAbUi();
             Controls.Add(_speedRuler);
             Controls.Add(bar);
             if (!Config.VideoSpeedToggle) _speedRuler.Hide();
@@ -490,15 +515,27 @@ namespace HoverExplorer
                     if (pending == 0)
                     {
                         _naturalEof = false;
-                        _paused = true;
-                        _btn.Text = "▶";
-                        if (_info != null && _info.DurationSec > 0) _pos = _info.DurationSec;
-                        try { if (_audioOn && _audio != null) _audio.Pause(); } catch { }
-                        UpdateTime();
-                        RaiseEndedUi();
+                        // AB 循环中播到结尾：回到 A 点续播，不视为播放结束
+                        if (_abA.HasValue && _abB.HasValue && _info != null && _info.DurationSec > 0)
+                        {
+                            SeekTo(Math.Max(0.0, Math.Min(0.999, _abA.Value / _info.DurationSec)));
+                        }
+                        else
+                        {
+                            _paused = true;
+                            _btn.Text = "▶";
+                            if (_info != null && _info.DurationSec > 0) _pos = _info.DurationSec;
+                            try { if (_audioOn && _audio != null) _audio.Pause(); } catch { }
+                            UpdateTime();
+                            RaiseEndedUi();
+                        }
                     }
                 }
                 UpdateTime();
+                // AB 循环：播放位置越过 B 点 → 回到 A 点续播（SeekTo 重启帧流并同步音频）
+                if (_abA.HasValue && _abB.HasValue && !_paused && !_oneShot && _info != null && _info.DurationSec > 0
+                    && _pos >= _abB.Value)
+                    SeekTo(Math.Max(0.0, Math.Min(0.999, _abA.Value / _info.DurationSec)));
             };
             _tick.Start();
 
@@ -926,6 +963,41 @@ namespace HoverExplorer
             _lbl.Text = MediaPreview.Fmt(TimeSpan.FromSeconds(_pos)) + " / " + MediaPreview.Fmt(TimeSpan.FromSeconds(_info.DurationSec));
             _prog.DurationSec = _info.DurationSec;
             _prog.Ratio = _pos / _info.DurationSec;
+        }
+
+        // AB 循环按钮三态同步：关闭(AB 原色) → 已标 A 点("A" 高亮) → 循环中("AB" 高亮)
+        private void UpdateAbUi()
+        {
+            if (_abBtn == null || _abBtn.IsDisposed) return;
+            bool hasA = _abA.HasValue, looping = hasA && _abB.HasValue;
+            _abBtn.Text = (hasA && !looping) ? "A" : "AB";
+            _abBtn.ForeColor = hasA ? MediaPreview.MAb : MediaPreview.MFg;
+            Tips.Set(_abBtn, I18n.T(looping ? "ab_loop_on" : (hasA ? "ab_loop_a" : "ab_loop_off")));
+            if (_info != null && _info.DurationSec > 0 && hasA)
+                _prog.SetAbRange(_abA.Value / _info.DurationSec, _abB.HasValue ? (double?)(_abB.Value / _info.DurationSec) : null);
+            else
+                _prog.SetAbRange(null, null);
+        }
+
+        private void ToggleAbLoop()
+        {
+            if (_info == null || _info.DurationSec <= 0) return;
+            double dur = _info.DurationSec;
+            double cur = Math.Max(0.0, Math.Min(dur, _pos));
+            if (!_abA.HasValue)
+            {
+                _abA = cur; _abB = null;   // 标记 A 点
+            }
+            else if (!_abB.HasValue)
+            {
+                if (cur <= _abA.Value + 0.2) _abA = cur;   // 与 A 点相同或在其之前：视为重新标记 A 点
+                else _abB = cur;                          // 标记 B 点并开始循环
+            }
+            else
+            {
+                _abA = null; _abB = null;   // 取消循环
+            }
+            UpdateAbUi();
         }
 
         private void TogglePlay()

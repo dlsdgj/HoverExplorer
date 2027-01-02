@@ -167,7 +167,7 @@ namespace HoverExplorer
 
     internal static class Program
     {
-        public const string Version = "1.2.1";
+        public const string Version = "1.2.2";
 
         private static string _desktopPath;
         private static string _publicDesktopPath;
@@ -211,6 +211,18 @@ namespace HoverExplorer
                 delegate(int x, int y, out Rectangle r, out bool d)
                 {
                     string p = ExplorerSupport.DetectHoverItem(x, y, out r, out d);
+                    return p == null ? null : ResolveHiddenExt(p);
+                }));
+            _hoverSources.Add(new HoverSource("arke", delegate { return Config.ArkeEnabled; },
+                delegate(int x, int y, out Rectangle r, out bool d)
+                {
+                    string p = ArkeSupport.DetectHoverItem(x, y, out r, out d);
+                    return p == null ? null : ResolveHiddenExt(p);
+                }));
+            _hoverSources.Add(new HoverSource("rustyfiles", delegate { return Config.RustyFilesEnabled; },
+                delegate(int x, int y, out Rectangle r, out bool d)
+                {
+                    string p = RustyFilesSupport.DetectHoverItem(x, y, out r, out d);
                     return p == null ? null : ResolveHiddenExt(p);
                 }));
             _hoverSources.Add(new HoverSource("perch", delegate { return Config.PerchEnabled; },
@@ -276,6 +288,31 @@ namespace HoverExplorer
                     NativeMethods.RDW_ALLCHILDREN | NativeMethods.RDW_UPDATENOW);
             }
         }
+        // 文件对话框打开/关闭瞬间主动刷新三类 UI 的对话框态（标题下划线等），无需等鼠标移动触发重绘
+        internal static void RefreshDialogSceneUi()
+        {
+            try
+            {
+                for (int i = 0; i < _pinCards.Count; i++)
+                {
+                    var c = _pinCards[i];
+                    if (c != null && !c.IsDisposed && c.IsHandleCreated) c.RefreshDialogScene();
+                }
+                for (int i = 0; i < _panels.Count; i++)
+                {
+                    var p = _panels[i];
+                    if (p == null || p.IsDisposed || !p.IsHandleCreated || !p.Visible) continue;
+                    p.ApplyDialogScene();
+                    NativeMethods.RedrawWindow(p.Handle, IntPtr.Zero, IntPtr.Zero,
+                        NativeMethods.RDW_INVALIDATE | NativeMethods.RDW_ERASE |
+                        NativeMethods.RDW_ALLCHILDREN | NativeMethods.RDW_UPDATENOW);
+                }
+                if (_entryListForm != null && !_entryListForm.IsDisposed)
+                    _entryListForm.RefreshDialogScene();
+            }
+            catch { }
+        }
+
         // 目录改名后同步已打开面板/悬停预览里的路径，避免它们仍指向改名前的旧路径
         public static void RebasePaths(string oldPrefix, string newPrefix)
         {
@@ -1999,6 +2036,8 @@ namespace HoverExplorer
                 PopupForm.EnsureExtPreviewTopmost();
                 return;
             }
+            // 另存为/打开对话框弹出或关闭：主动刷新桌面卡片、文件列表、收藏列表的标题下划线与填入态
+            if (DialogSupport.SceneChanged()) RefreshDialogSceneUi();
 
             NativeMethods.POINT pt;
             NativeMethods.GetCursorPos(out pt);
@@ -2547,7 +2586,7 @@ namespace HoverExplorer
         private static void MaybeClose()
         {
             // "离开不关闭"保护范围仅限：二级+子面板 或 面板内预览（用户在列表里展开的深层内容）；
-            // 一级列表切换照常关闭；桌面/资源管理器直接悬停的文件预览（ext）始终正常关闭
+            // 一级列表（含卡片弹出的文件列表）离开/切换照常关闭；桌面/资源管理器/卡片直接预览同样正常关闭
             if (Config.KeepOnLeave)
             {
                 bool hasDeep = _panels.Any(p => !p.IsDisposed && !p.Pinned && p.Level >= 1);
@@ -2612,6 +2651,10 @@ namespace HoverExplorer
                 p = TcSupport.DetectHoverItem(mx, my, out hr, out isDir);
             else if (Config.ExplorerEnabled)
                 p = ExplorerSupport.DetectHoverItem(mx, my, out hr, out isDir);
+            if (string.IsNullOrEmpty(p) && Config.ArkeEnabled)
+                p = ArkeSupport.DetectHoverItem(mx, my, out hr, out isDir);
+            if (string.IsNullOrEmpty(p) && Config.RustyFilesEnabled)
+                p = RustyFilesSupport.DetectHoverItem(mx, my, out hr, out isDir);
             if (string.IsNullOrEmpty(p) && Config.PerchEnabled)
                 p = PerchSupport.DetectHoverItem(mx, my, out hr, out isDir);
             if (string.IsNullOrEmpty(p)) return;
@@ -2698,12 +2741,6 @@ namespace HoverExplorer
             _panels.Clear();
             _panels.AddRange(toKeep);
             MaybeTrimMemory();
-        }
-
-        // 卡片徽章悬停弹出的文件夹列表：卡片侧轮询调它收起（鼠标离开 卡片∪面板 后）
-        internal static void CloseHoverPanels()
-        {
-            if (_panels.Any(p => !p.IsDisposed && !p.Pinned)) CloseAll();
         }
 
         // ===== 历史/收藏文件夹入口 =====
@@ -2862,6 +2899,32 @@ namespace HoverExplorer
             ShowEntryList(x, y, false, EntryListMode.FavoritesOnly);
         }
 
+        // 强制把窗口带到前台并激活：HE 常驻后台，直接 SetForegroundWindow 会被前台锁拒绝，
+        // 借 AttachThreadInput 挂到前台线程的输入队列再激活（绕过前台锁的经典做法）
+        internal static void ForceForeground(IntPtr h)
+        {
+            try
+            {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                uint fgThread = 0;
+                if (fg != IntPtr.Zero) NativeMethods.GetWindowThreadProcessId(fg, out fgThread);
+                uint cur = NativeMethods.GetCurrentThreadId();
+                bool attached = false;
+                if (fgThread != 0 && fgThread != cur) attached = NativeMethods.AttachThreadInput(cur, fgThread, true);
+                try
+                {
+                    NativeMethods.SetForegroundWindow(h);
+                    NativeMethods.SetWindowPos(h, NativeMethods.HWND_TOP, 0, 0, 0, 0,
+                        NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE);
+                }
+                finally
+                {
+                    if (attached) NativeMethods.AttachThreadInput(cur, fgThread, false);
+                }
+            }
+            catch { }
+        }
+
         // underCursor=true（快捷键弹出）：列表水平居中于光标、主体在鼠标下方，光标压进顶部
         internal static void ShowEntryList(int x, int y, bool underCursor)
         {
@@ -2909,8 +2972,19 @@ namespace HoverExplorer
             f.Show();
             // 仅在置顶开启时进 TopMost band：关闭置顶（记住状态）后固定面板不再被强推到所有窗口之上
             if (f.TopMost)
+            {
                 NativeMethods.SetWindowPos(f.Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
                     NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+            }
+            else
+            {
+                // 非置顶：HE 是后台进程，仅 Show() 的新窗口常被压在其他软件下方。
+                // 先提升到普通窗口带顶部；主动触发（热键/卡片点击）再强制激活拿焦点，
+                // 悬停触发只提升不抢焦点，避免打断正在打字的前台程序。
+                NativeMethods.SetWindowPos(f.Handle, NativeMethods.HWND_TOP, 0, 0, 0, 0,
+                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE);
+                if (underCursor) ForceForeground(f.Handle);
+            }
             _entryArmed = true;   // 主动弹出（热键/卡片点击/区域悬停）= 新会话，恢复正常武装语义
             DebugLog("[entry] list shown at " + x + "," + y);
         }
@@ -3044,6 +3118,36 @@ namespace HoverExplorer
             }
         }
 
+        // 用设置中的外部文件管理器打开文件夹（高级与集成 → 文件管理器路径）。
+        // 留空或启动失败回退系统默认（资源管理器）。args 传额外参数（如 explorer 的 /select）。
+        internal static void OpenFolderExternal(string dir, string args = null)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            string fm = (Config.FileManagerPath ?? "").Trim();
+            if (fm.Length > 0 && File.Exists(fm))
+            {
+                try
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo(fm)
+                    {
+                        UseShellExecute = true,
+                        Arguments = (args != null ? args + " " : "") + "\"" + dir + "\"",
+                        WorkingDirectory = System.IO.Path.GetDirectoryName(fm) ?? ""
+                    };
+                    System.Diagnostics.Process.Start(psi);
+                    DebugLog("[fm] " + fm + " " + args + " " + dir);
+                    return;
+                }
+                catch (Exception ex) { DebugLog("[fm] launch fail " + fm + " " + ex.Message); }
+            }
+            try
+            {
+                if (args != null) System.Diagnostics.Process.Start("explorer.exe", args + ",\"" + dir + "\"");
+                else System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(dir) { UseShellExecute = true });
+            }
+            catch (Exception ex) { DebugLog("[fm] explorer open fail " + dir + " " + ex.Message); }
+        }
+
         // 收藏·历史列表点击：用资源管理器打开文件夹（不再展开 HoverExplorer 级联列表）
         internal static void OpenFolderInExplorer(string path, Point pt)
         {
@@ -3053,13 +3157,9 @@ namespace HoverExplorer
             var nonPinned = _panels.Where(p => !p.Pinned).ToList();
             foreach (var p in nonPinned) p.ClosePanel();
             _panels.RemoveAll(p => !p.Pinned);
-            try
-            {
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
-                EntryListForm.RecordRecent(path);
-                DebugLog("[entry] folder explorer-opened " + path);
-            }
-            catch (Exception ex) { DebugLog("[entry] explorer open fail: " + ex.Message); }
+            OpenFolderExternal(path);
+            EntryListForm.RecordRecent(path);
+            DebugLog("[entry] folder explorer-opened " + path);
         }
 
         // 从入口列表点击展开某文件夹的级联列表

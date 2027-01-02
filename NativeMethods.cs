@@ -293,6 +293,9 @@ namespace HoverExplorer
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
         [StructLayout(LayoutKind.Sequential)]
         public struct GUITHREADINFO
         {
@@ -638,6 +641,25 @@ namespace HoverExplorer
         internal static void Begin(System.Drawing.Graphics g)
         {
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        }
+
+        // 对话框场景下标题下划线字体：按基础 Font 缓存，避免每次重绘新建 Font。
+        // Font 的 Equals/GetHashCode 基于字体族/字号/样式，配置换字体后会自动命中新条目。
+        private static readonly System.Collections.Generic.Dictionary<System.Drawing.Font, System.Drawing.Font> _underlines =
+            new System.Collections.Generic.Dictionary<System.Drawing.Font, System.Drawing.Font>();
+        internal static System.Drawing.Font Underline(System.Drawing.Font baseFont)
+        {
+            if (baseFont == null) return null;
+            System.Drawing.Font u;
+            lock (_underlines)
+            {
+                if (!_underlines.TryGetValue(baseFont, out u) || u == null)
+                {
+                    u = new System.Drawing.Font(baseFont, System.Drawing.FontStyle.Underline);
+                    _underlines[baseFont] = u;
+                }
+            }
+            return u;
         }
 
         // 文字 + 形状都走高质量抗锯齿（用于纯自绘面板）

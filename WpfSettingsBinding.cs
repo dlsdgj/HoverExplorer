@@ -580,7 +580,8 @@ namespace HoverExplorer.Wpf
                 RefreshDisplays();
                 // 列表背景图参数变化即时生效：刷新所有开着列表面板的重绘
                 // （模糊度缓存键含 blur 值会自动重建；遮罩浓度在绘制时叠加，无需清缓存）
-                if (key == "ListBgBlur" || key == "ListBgVeil") Program.RefreshBgPanels();
+                // 图标模式瓦片背景透明度同样即时重绘所有存活面板（含固定面板）
+                if (key == "ListBgBlur" || key == "ListBgVeil" || key == "IconTileBgAlpha") Program.RefreshBgPanels();
             }
             catch (Exception ex)
             {
@@ -751,6 +752,11 @@ namespace HoverExplorer.Wpf
                 Program.ApplyTrayIcon();
                 return;
             }
+            if (key == "FileManagerPath")
+            {
+                Config.Save();
+                return;
+            }
             if (key == "Theme") { Program.ApplyThemeChange(); return; }
             if (key.StartsWith("Tray") || IsTrayEnable(key))
             {
@@ -795,6 +801,7 @@ namespace HoverExplorer.Wpf
                 case "RowSwapSides":
                 case "RowHideBandLine":
                 case "StatusFilter":
+                case "IconDensity":
                 case "ListBgImage":
                 case "ListBgBlur": return true;
             }
@@ -1197,6 +1204,7 @@ namespace HoverExplorer.Wpf
                 case "gen": GeneratorLinks.Open(p.Length > 1 ? p[1] : "list"); return;
                 case "bgimg": BgImgAction(p); return;
                 case "tray": TrayBrowse(); return;
+                case "fm": FmBrowse(); return;
                 case "mp3fixer": Mp3Fixer(); return;
                 case "wechat":
                     try { System.Windows.Clipboard.SetText("jtugqivi"); } catch { }
@@ -1780,6 +1788,19 @@ namespace HoverExplorer.Wpf
                 TextBox tb = FindKeyTextBox("TrayIconPath");
                 if (tb != null) tb.Text = ofd.FileName;
                 Write("TrayIconPath", ofd.FileName);
+            }
+        }
+
+        // 外部文件管理器路径浏览（.exe）
+        private static void FmBrowse()
+        {
+            using (System.Windows.Forms.OpenFileDialog ofd = new System.Windows.Forms.OpenFileDialog())
+            {
+                ofd.Filter = "程序|*.exe|All|*.*";
+                if (ofd.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
+                TextBox tb = FindKeyTextBox("FileManagerPath");
+                if (tb != null) tb.Text = ofd.FileName;
+                Write("FileManagerPath", ofd.FileName);
             }
         }
 

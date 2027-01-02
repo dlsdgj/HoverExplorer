@@ -488,8 +488,8 @@ namespace HoverExplorer
             internal List<FavoriteGroup> Owner; // 分组所在的兄弟列表（供 GroupHeader 池键复用）
         }
 
-        // 图标模式分组：按列宽把 EntryRow(tile) 排成网格，整体作为一个 LayoutBlock 参与高度均衡分栏，
-        // 不拆列、不与分组头分离。tile 本身复用 _fnMakeRow 的全部悬停/点击/拖拽/预览管线。
+        // 图标模式网格行容器：按列宽把 EntryRow(tile) 排成网格，每行作为一个 LayoutBlock 参与分栏流入，
+        // 行内 tile 不拆开，行与行之间可跨列（续接处补色条）。tile 复用 _fnMakeRow 的全部悬停/点击/拖拽/预览管线。
         private sealed class IconTileGrid : Panel
         {
             internal IconTileGrid()
@@ -579,39 +579,46 @@ namespace HoverExplorer
             int iconMode = g.IconMode == 4 ? 4 : (g.IconMode == 1 ? 1 : 0);
             if (iconMode != 0)
             {
-                // 图标模式：整组 tile 排成网格，作为一个 LayoutBlock 参与列高均衡，不拆列、不与分组头分离
+                // 图标模式：按网格"行"拆成独立小 LayoutBlock 流入各列（行内 tile 同列对齐不拆开），
+                // 底部放不下时只换下一行而不是整组换列，避免列底大片空白；
+                // 跨列处沿用 cont 续接色条，分栏时再由表头保护保证分组头不孤悬列底
                 int iconSz, tileW, tileH;
                 bool showName;
                 IconTileMetrics(iconMode, g, out iconSz, out tileW, out tileH, out showName);
                 int tw = Dpi.S(tileW), th = Dpi.S(tileH), gap = Dpi.S(4), pad = Dpi.S(4);
                 var items = g.Items.Where(ItemMatches).ToList();
                 int perRow = Math.Max(1, (colW - pad * 2 + gap) / (tw + gap));
-                int rows = items.Count > 0 ? (items.Count + perRow - 1) / perRow : 0;
-                var grid = new IconTileGrid { BackColor = Config.ListBg };
-                var tiles = new List<EntryRow>();
-                for (int i = 0; i < items.Count; i++)
+                // Height 含 2px 内留白 + 块间 2px 间距 = 原行距 th+gap，视觉间距与拆前一致
+                int blockH = th + Dpi.S(2);
+                for (int r0 = 0; r0 < items.Count; r0 += perRow)
                 {
-                    string itemPath = items[i];
-                    var row = RentProto<EntryRow>(RowPoolKey(itemPath, g), () => new EntryRow());
-                    row = _fnMakeRow(itemPath, true, idx++, font, subFont, zebra++, g, row);
-                    row.Highlight = _query;
-                    row.Location = new Point(pad + (i % perRow) * (tw + gap), pad + (i / perRow) * (th + gap));
-                    row.Size = new Size(tw, th);
-                    grid.Controls.Add(row);
-                    tiles.Add(row);
+                    int cnt = Math.Min(perRow, items.Count - r0);
+                    var grid = new IconTileGrid { BackColor = Config.ListBg };
+                    var tiles = new List<EntryRow>(cnt);
+                    for (int j = 0; j < cnt; j++)
+                    {
+                        int i = r0 + j;
+                        string itemPath = items[i];
+                        var row = RentProto<EntryRow>(RowPoolKey(itemPath, g), () => new EntryRow());
+                        row = _fnMakeRow(itemPath, true, idx++, font, subFont, zebra++, g, row);
+                        row.Highlight = _query;
+                        row.Location = new Point(pad + j * (tw + gap), 0);
+                        row.Size = new Size(tw, th);
+                        grid.Controls.Add(row);
+                        tiles.Add(row);
+                    }
+                    blocks.Add(new LayoutBlock
+                    {
+                        Control = grid,
+                        Height = blockH,
+                        TopKey = topKey,
+                        TopColor = topColor,
+                        Tiles = tiles,
+                        Group = g,
+                        Depth = depth,
+                        Owner = owner,
+                    });
                 }
-                int gridH = rows > 0 ? pad * 2 + rows * (th + gap) - gap : 0;
-                blocks.Add(new LayoutBlock
-                {
-                    Control = grid,
-                    Height = gridH,
-                    TopKey = topKey,
-                    TopColor = topColor,
-                    Tiles = tiles,
-                    Group = g,
-                    Depth = depth,
-                    Owner = owner,
-                });
             }
             else
             {
@@ -748,10 +755,15 @@ namespace HoverExplorer
                 _favColumns.Add(new ColumnInfo { Index = c, X = left + c * (actualW + gap), Width = actualW });
             var headerInCol = new HashSet<string>(StringComparer.Ordinal);
             int col = 0, y = Dpi.S(4);
-            foreach (var b in blocks)
+            for (int bi = 0; bi < blocks.Count; bi++)
             {
+                var b = blocks[bi];
                 int step = b.Height + Dpi.S(2);
-                if (col < n - 1 && y > Dpi.S(4) && y + step > target)
+                // 分组头不孤悬列底：表头自身放得下但第一块内容放不下时，表头一并移到下一列
+                int needH = step;
+                if (b.IsHeader && bi + 1 < blocks.Count)
+                    needH += blocks[bi + 1].Height + Dpi.S(2);
+                if (col < n - 1 && y > Dpi.S(4) && y + needH > target)
                 {
                     col++;
                     y = Dpi.S(4);
@@ -1274,7 +1286,12 @@ namespace HoverExplorer
             if (h == null || e == null) return;
             if (e.Data.GetDataPresent(GroupDragFmt) || e.Data.GetDataPresent(DragFmtRow)) e.Effect = DragDropEffects.Move;
             else if (!h.Virtual && e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
                 e.Effect = (e.KeyState & 4) != 0 ? DragDropEffects.Move : DragDropEffects.Copy;
+                // 外部文件拖到文件夹分组标题上：立即弹出该文件夹的级联列表（含子级联），
+                // 让文件可以直接拖进子文件夹，而不是只能落进分组
+                ShowFolderGroupDropCascade(h);
+            }
             else if (!h.Virtual && LinkEntry.HasLinkData(e.Data))
                 e.Effect = DragDropEffects.Copy;   // 浏览器链接可直接拖到分组标题落组
         }
@@ -1555,6 +1572,12 @@ namespace HoverExplorer
             if (MenuRect.Contains(pt)) { _form.OpenGroupMenu(this); return; }
             if (Virtual) { _form.ToggleHistory(); return; }
             if (ArrowRect.Contains(pt)) { _form.ToggleGroup(Group); return; }
+            // 对话框场景点文件夹分组标题 = 让对话框进入该分组文件夹
+            if (DialogSupport.IsInDialogScene() && Group != null && !string.IsNullOrEmpty(Group.Folder))
+            {
+                _form.ActivateFolderGroup(this);
+                return;
+            }
             _form.SelectGroupHeader(this);
         }
 
@@ -1626,6 +1649,14 @@ namespace HoverExplorer
             _form.DropOnGroup(this, e, ZoneAt(PointToClient(new Point(e.X, e.Y))));
         }
 
+        // 仅“文件夹分组”（作为文件夹显示，Group.Folder 非空）在对话框场景下加下划线；
+        // 普通收藏分组（如 收藏/exe/ob）不加
+        private bool IsUnderlinedFolderGroup()
+        {
+            return !Virtual && Group != null && !string.IsNullOrEmpty(Group.Folder)
+                && DialogSupport.IsInDialogScene();
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
@@ -1653,10 +1684,11 @@ namespace HoverExplorer
                 }
                 else
                     nameX = Dpi.S(26);
-                string name = RowLabel.MidEllipsis(g, Group.Name, _titleFont, Math.Max(Dpi.S(20), rightBtn - nameX - Dpi.S(8)));
+                Font titleFont = IsUnderlinedFolderGroup() ? TextPaint.Underline(_titleFont) : _titleFont;
+                string name = RowLabel.MidEllipsis(g, Group.Name, titleFont, Math.Max(Dpi.S(20), rightBtn - nameX - Dpi.S(8)));
                 using (var b = new SolidBrush(Config.ListFg))
-                    g.DrawString(name, _titleFont, b, nameX, (Height - _titleFont.Height) / 2f);
-                float nx = nameX + g.MeasureString(name, _titleFont).Width + Dpi.S(6);
+                    g.DrawString(name, titleFont, b, nameX, (Height - titleFont.Height) / 2f);
+                float nx = nameX + g.MeasureString(name, titleFont).Width + Dpi.S(6);
                 if (nx < rightBtn - Dpi.S(6))
                     using (var p = new Pen(Config.ListMu) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash })
                         g.DrawLine(p, nx, Height / 2f, rightBtn - Dpi.S(6), Height / 2f);
@@ -1696,13 +1728,14 @@ namespace HoverExplorer
             float countW = TextRenderer.MeasureText(g, countTxt, _titleFont,
                 new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
             int iconW = folderBig != null ? Dpi.S(18) : 0;
-            string shown = RowLabel.MidEllipsis(g, name2, _titleFont, Math.Max(Dpi.S(20), NameRect.Width - countW - iconW));
-            float nameY = (Height - _titleFont.Height) / 2f;
+            Font hdrFont = IsUnderlinedFolderGroup() ? TextPaint.Underline(_titleFont) : _titleFont;
+            string shown = RowLabel.MidEllipsis(g, name2, hdrFont, Math.Max(Dpi.S(20), NameRect.Width - countW - iconW));
+            float nameY = (Height - hdrFont.Height) / 2f;
             if (folderBig != null)
                 g.DrawImage(folderBig, NameRect.X, (Height - Dpi.S(16)) / 2f, Dpi.S(16), Dpi.S(16));
             using (var b = new SolidBrush(Config.ListFg))
-                g.DrawString(shown, _titleFont, b, NameRect.X + iconW, nameY);
-            float shownW = TextRenderer.MeasureText(g, shown, _titleFont,
+                g.DrawString(shown, hdrFont, b, NameRect.X + iconW, nameY);
+            float shownW = TextRenderer.MeasureText(g, shown, hdrFont,
                 new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
             using (var b = new SolidBrush(Config.ListMu))
                 g.DrawString(countTxt, _titleFont, b, NameRect.X + iconW + shownW, nameY);

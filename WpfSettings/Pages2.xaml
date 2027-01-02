@@ -125,7 +125,18 @@
                 <c:SettingRow c:Cfg.I18n="perch_hover_row" c:Cfg.Desc="perch_hover_desc">
                     <ToggleButton c:Cfg.Key="PerchEnabled" Style="{DynamicResource Switch}"/>
                 </c:SettingRow>
-                <Border Style="{DynamicResource Hint}"><TextBlock c:Cfg.I18n="scene_explorer_hint" Foreground="{DynamicResource HintTextBrush}"/></Border>
+                <c:SettingRow c:Cfg.I18n="arke_hover_row" c:Cfg.Desc="arke_hover_desc">
+                    <ToggleButton c:Cfg.Key="ArkeEnabled" Style="{DynamicResource Switch}"/>
+                </c:SettingRow>
+                <c:SettingRow c:Cfg.I18n="rustyfiles_hover_row" c:Cfg.Desc="rustyfiles_hover_desc">
+                    <ToggleButton c:Cfg.Key="RustyFilesEnabled" Style="{DynamicResource Switch}"/>
+                </c:SettingRow>
+                <c:SettingRow c:Cfg.I18n="fm_path_row" c:Cfg.Desc="fm_path_desc">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBox c:Cfg.Key="FileManagerPath" Width="150" Margin="0,0,6,0"/>
+                        <Button c:Cfg.I18n="fm_browse" c:Cfg.Action="fm:browse"/>
+                    </StackPanel>
+                </c:SettingRow>
                 <Border Style="{DynamicResource Hint}"><TextBlock c:Cfg.I18n="hint_integration" Foreground="{DynamicResource HintTextBrush}"/></Border>
                 <TextBlock Margin="14,4,14,2"><Hyperlink c:Cfg.I18n="hidden_features_obsidian_link" c:Cfg.Link="https://github.com/dlsdgj/hover-link-preview"/></TextBlock>
                 <TextBlock Margin="14,2,14,6"><Hyperlink c:Cfg.I18n="hidden_features_perch_link" c:Cfg.Link="https://github.com/dlsdgj/perch"/></TextBlock>

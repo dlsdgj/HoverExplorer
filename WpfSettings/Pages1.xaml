@@ -139,6 +139,23 @@
                     <c:SettingRow c:Cfg.I18n="icon_trigger_width" c:Cfg.Desc="icon_trigger_width_desc">
                         <c:Stepper c:Cfg.Key="IconTriggerWidth" Value="0" Min="0" Max="400" Step="4" Suffix=" px"/>
                     </c:SettingRow>
+                    <c:SettingRow c:Cfg.I18n="icon_density" c:Cfg.Desc="icon_density_desc">
+                        <ComboBox c:Cfg.Key="IconDensity" Width="132" SelectedIndex="2">
+                            <ComboBoxItem c:Cfg.I18n="density_loose"/>
+                            <ComboBoxItem c:Cfg.I18n="density_normal"/>
+                            <ComboBoxItem c:Cfg.I18n="density_compact"/>
+                            <ComboBoxItem c:Cfg.I18n="density_ultra"/>
+                        </ComboBox>
+                    </c:SettingRow>
+                    <c:SettingRow c:Cfg.I18n="icon_tile_alpha" c:Cfg.Desc="icon_tile_alpha_desc">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Slider c:Cfg.Key="IconTileBgAlpha" Width="180" Minimum="0" Maximum="255"
+                                    SmallChange="1" LargeChange="16" IsSnapToTickEnabled="True" TickFrequency="1"/>
+                            <TextBlock c:Cfg.Key="IconTileBgAlpha" MinWidth="32" TextAlignment="Right"
+                                       VerticalAlignment="Center" Margin="10,0,0,0"/>
+                            <TextBlock Text="/255" VerticalAlignment="Center" Foreground="{DynamicResource SubTextBrush}"/>
+                        </StackPanel>
+                    </c:SettingRow>
                     <c:SettingRow c:Cfg.I18n="ffmpeg_path_row" c:Cfg.Desc="ffmpeg_path_desc">
                         <StackPanel Orientation="Horizontal">
                             <TextBox c:Cfg.Key="FfmpegPath" Width="150" Margin="0,0,6,0"/>
@@ -334,6 +351,15 @@
                         </c:SettingRow>
                         <c:SettingRow c:Cfg.I18n="show_resource" c:Cfg.Desc="show_resource_desc">
                             <ToggleButton c:Cfg.Key="ShowResourceUsage" Style="{DynamicResource Switch}"/>
+                        </c:SettingRow>
+                        <c:SettingRow c:Cfg.I18n="icon_tile_alpha" c:Cfg.Desc="icon_tile_alpha_desc">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Slider c:Cfg.Key="IconTileBgAlpha" Width="180" Minimum="0" Maximum="255"
+                                        SmallChange="1" LargeChange="16" IsSnapToTickEnabled="True" TickFrequency="1"/>
+                                <TextBlock c:Cfg.Key="IconTileBgAlpha" MinWidth="32" TextAlignment="Right"
+                                           VerticalAlignment="Center" Margin="10,0,0,0"/>
+                                <TextBlock Text="/255" VerticalAlignment="Center" Foreground="{DynamicResource SubTextBrush}"/>
+                            </StackPanel>
                         </c:SettingRow>
                         <Border Style="{DynamicResource Hint}"><TextBlock c:Cfg.I18n="hint_dbl_click" Foreground="{DynamicResource HintTextBrush}"/></Border>
                         <Border Style="{DynamicResource Hint}"><TextBlock c:Cfg.I18n="hint_ctrl_wheel" Foreground="{DynamicResource HintTextBrush}"/></Border>

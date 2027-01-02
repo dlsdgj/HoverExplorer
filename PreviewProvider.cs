@@ -53,6 +53,21 @@ namespace HoverExplorer
             return Config.PreviewEnabled(KindOf(Path.GetExtension(path).ToLowerInvariant()));
         }
 
+        // 同类型筛选：滚轮/键盘切换文件只在与当前文件同一分类（图片/视频/音频/文本/…）之间循环，
+        // 与设置面板的分类开关共用 KindOf 判定（混合类型目录里不会视频→图片/文本跨类跳转）。
+        // SVG 在 KindOf 里归 Other，但它有独立预览，单独成组不与 exe/lnk 等元数据文件混切
+        internal static Func<string, bool> SameKindFilter(string path)
+        {
+            string curKey = NavKindKey(Path.GetExtension(path ?? "").ToLowerInvariant());
+            return f => NavKindKey(Path.GetExtension(f).ToLowerInvariant()) == curKey;
+        }
+
+        private static string NavKindKey(string ext)
+        {
+            if (Config.SvgExts.Contains(ext)) return "svg";
+            return KindOf(ext).ToString();
+        }
+
         public static PreviewResult Generate(string full)
         {
             string ext = Path.GetExtension(full).ToLowerInvariant();

@@ -469,10 +469,59 @@ namespace HoverExplorer
         // 对话框上下文赋值后刷新标题（构造时 Head 已建立，但 DialogHwnd 是之后才传入的）
         internal void RefreshDialogTitle()
         {
-            if (_titleLbl == null) return;
-            bool inDialog = DialogHwnd != IntPtr.Zero && DialogSupport.IsDialogAlive(DialogHwnd);
-            _titleLbl.Text = inDialog ? I18n.T("dlg_scene_title") : I18n.T("entry_title");
-            _titleLbl.ForeColor = inDialog ? Config.Accent : Config.ListFg;
+            _fnSyncTitle();
+        }
+
+        // 当前是否存在可用的文件/选文件夹对话框（顺带回填 DialogHwnd，供标题点击与拖拽判断共用）
+        private bool _fnInDialogScene()
+        {
+            IntPtr dlg = DialogSupport.ResolveTargetDialog(DialogHwnd);
+            if (dlg != IntPtr.Zero) DialogHwnd = dlg;
+            return dlg != IntPtr.Zero;
+        }
+
+        // 对话框场景点击收藏面板标题（“📂 文件对话框场景 · 点击填入”）：
+        // 把 Ctrl/Shift 多选中的文件批量填入当前对话框；只选了文件夹则让对话框进入该目录（选文件夹弹窗则选中目录）。
+        private void _fnFillSelectionToDialog()
+        {
+            IntPtr dlg = DialogSupport.ResolveTargetDialog(DialogHwnd);
+            DialogHwnd = dlg;
+            LinkEntry.Diag("[dlg-fill] entry-title-click sel=" + _selectedPaths.Count + " dlg=0x" + dlg.ToString("X"));
+            if (dlg == IntPtr.Zero) { _fnToast(I18n.T("dlg_gone")); return; }
+
+            // 按路径排序保证多次点击时填入顺序稳定；链接与目录分开处理
+            var sel = _selectedPaths.Where(p => !string.IsNullOrEmpty(p))
+                                   .OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+            var files = sel.Where(p => File.Exists(p) && !Directory.Exists(p) && !LinkEntry.IsLink(p)).ToList();
+            var dirs = sel.Where(p => Directory.Exists(p)).ToList();
+
+            if (DialogSupport.IsFolderDialog(dlg))
+            {
+                string pickDir = dirs.Count > 0 ? dirs[0] : (files.Count > 0 ? Path.GetDirectoryName(files[0]) : null);
+                if (!string.IsNullOrEmpty(pickDir) && DialogSupport.SelectFolderInDialog(dlg, pickDir, false))
+                {
+                    _fnToast(I18n.T("dlg_fill_ok"));
+                    LinkEntry.Diag("[dlg-fill] entry-title folder-pick ok " + pickDir);
+                }
+                else _fnToast(I18n.T("dlg_fill_none"));
+                return;
+            }
+
+            if (files.Count > 0)
+            {
+                bool ok = DialogSupport.FillFileNames(dlg, files);
+                LinkEntry.Diag("[dlg-fill] entry-title files=" + files.Count + " ok=" + ok);
+                _fnToast(I18n.T(ok ? "dlg_fill_ok" : "dlg_fill_fail"));
+                return;
+            }
+            if (dirs.Count > 0)
+            {
+                bool ok = DialogSupport.Navigate(dlg, dirs[0]);
+                LinkEntry.Diag("[dlg-fill] entry-title nav-dir ok=" + ok + " " + dirs[0]);
+                _fnToast(I18n.T(ok ? "dlg_fill_ok" : "dlg_fill_fail"));
+                return;
+            }
+            _fnToast(I18n.T("dlg_fill_none"));
         }
         private readonly List<Control> _rows = new List<Control>();   // 分组标签+行（重建时清除）
         private readonly HashSet<string> _selectedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // Ctrl+点击/Shift+区间多选
@@ -617,8 +666,30 @@ namespace HoverExplorer
                 Size = new Size(_headPanel.Width - Dpi.S(100), Dpi.S(20)),
                 Cursor = Cursors.Hand,
             };
-            // 标题栏不再挂"点击展开·右键管理"提示（无效提示，移除）
-            _titleLbl.MouseDown += drag;
+            // 对话框场景下标题栏既要可拖动移动位置，又要单击触发填入：
+            // 按下先记起点，移动超阈值才进 SC_MOVE 循环，否则抬起走 Click 填入（与文件列表标题一致）
+            Point titleDown = new Point(int.MinValue, int.MinValue);
+            int titleDragTick = 0;
+            _titleLbl.MouseDown += (s, e) =>
+            {
+                if (e.Button != MouseButtons.Left) return;
+                if (!_fnInDialogScene()) { drag(s, e); return; }
+                titleDown = e.Location;
+            };
+            _titleLbl.MouseMove += (s, e) =>
+            {
+                if (e.Button != MouseButtons.Left || titleDown.X == int.MinValue) return;
+                if (Math.Abs(e.X - titleDown.X) <= 3 && Math.Abs(e.Y - titleDown.Y) <= 3) return;
+                titleDown = new Point(int.MinValue, int.MinValue);
+                titleDragTick = Environment.TickCount;
+                drag(s, e);
+            };
+            _titleLbl.Click += (s, e) =>
+            {
+                // 拖动刚结束的余波 Click 不触发填入（用时间窗避免模态 SC_MOVE 吞掉 Click 后残留标记）
+                if (titleDragTick != 0 && Environment.TickCount - titleDragTick < 400) return;
+                if (_fnInDialogScene()) _fnFillSelectionToDialog();
+            };
             _headPanel.Controls.Add(_titleLbl);
 
             // 图钉：固定后不随鼠标离开自动关闭（TopMost 由独立的置顶按钮控制）。
@@ -904,19 +975,21 @@ namespace HoverExplorer
                 _anchorIndex = from;
                 return;
             }
+            bool inDlg = _fnInDialogScene();
             _fnClearSelection();
             _anchorIndex = -1;
             // 链接行：整行点击直接用默认浏览器打开，不计入历史
             if (LinkEntry.IsLink(path))
             {
                 _fnOpenLink(path);
-                if (!_pinned) Close();
+                if (!_pinned && !inDlg) Close();
                 return;
             }
             var pt = row.PointToScreen(Point.Empty);
             RecordRecent(path);
             _fnOpenPath(path, pt);
-            if (!_pinned) Close();
+            // 对话框场景选入文件后保留收藏列表，方便继续多选/补选，不自动收起
+            if (!_pinned && !inDlg) Close();
         }
 
         // ---- 分组标签切换（立即切换，无延时） ----
@@ -954,9 +1027,31 @@ namespace HoverExplorer
         {
             if (_titleLbl == null) return;
             bool inDialog = DialogHwnd != IntPtr.Zero && DialogSupport.IsDialogAlive(DialogHwnd);
-            _titleLbl.Text = inDialog ? I18n.T("dlg_scene_title")
-                : (_curG < 0 ? "🕘 " + I18n.T("hist_bar") : I18n.T("fav_list_title"));
-            _titleLbl.ForeColor = inDialog ? Config.Accent : Config.ListFg;
+            // 标题栏“收藏列表/历史”始终保持原样（不加下划线、不换色），仅 tooltip 提示对话框场景可点标题填入
+            _titleLbl.Text = _curG < 0 ? "🕘 " + I18n.T("hist_bar") : I18n.T("fav_list_title");
+            _titleLbl.ForeColor = Config.ListFg;
+            _titleLbl.Font = Config.ListTitleFont();
+            Tips.Set(_titleLbl, inDialog ? I18n.T("dlg_fill_tip") : "");
+        }
+
+        // 对话框后开/先关时同步标题（含下划线）与填入态
+        private void _fnSyncDialogSceneTitle()
+        {
+            if (_titleLbl == null) return;
+            bool inScene = DialogSupport.IsInDialogScene();
+            IntPtr cur = DialogHwnd != IntPtr.Zero && DialogSupport.IsDialogAlive(DialogHwnd) ? DialogHwnd : IntPtr.Zero;
+            IntPtr next = inScene ? (cur != IntPtr.Zero ? cur : DialogSupport.ActiveDialog) : IntPtr.Zero;
+            if (next != cur) { DialogHwnd = next; _fnSyncTitle(); }
+        }
+
+        // 对话框打开/关闭瞬间由 Program 主动调用：同步填入态并整表重绘（标题与行标题下划线即时生效）
+        internal void RefreshDialogScene()
+        {
+            _fnSyncDialogSceneTitle();
+            if (!IsHandleCreated || IsDisposed) return;
+            NativeMethods.RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero,
+                NativeMethods.RDW_INVALIDATE | NativeMethods.RDW_ERASE |
+                NativeMethods.RDW_ALLCHILDREN | NativeMethods.RDW_UPDATENOW);
         }
 
         // 自动高度模式下，大纲内容变高时同步增高列表区（上限与整表构建一致），
@@ -1190,16 +1285,32 @@ namespace HoverExplorer
             RefreshGroupContentLocal(grp);   // 拖入只影响该分组：只重建它的内容块
         }
 
-        // 行点击：文件对话框场景下选入对话框；否则文件用默认程序打开、文件夹走 _onOpenFolder
+        // 行点击：文件对话框打开期间，文件夹让对话框进入该目录、文件选入文件名框（链接不塞入文件名框）；
+        // 否则文件用默认程序打开、文件夹走 _onOpenFolder
         private void _fnOpenPath(string path, Point pt)
         {
-            if (DialogHwnd != IntPtr.Zero)
+            if (!LinkEntry.IsLink(path) && (Directory.Exists(path) || File.Exists(path)))
             {
-                if (!DialogSupport.IsDialogAlive(DialogHwnd)) DialogHwnd = IntPtr.Zero;
-                else if (DialogSupport.SelectInDialog(DialogHwnd, path, false))
+                // 点击时动态解析：面板打开后才弹出的对话框、收藏列表本身没绑定 DialogHwnd 都能命中
+                IntPtr dlg = DialogSupport.ResolveTargetDialog(DialogHwnd);
+                DialogHwnd = dlg;
+                if (dlg != IntPtr.Zero)
                 {
-                    Program.DebugLog("[dialog] entry-select " + path);
-                    return;
+                    if (DialogSupport.IsFolderDialog(dlg))
+                    {
+                        // 「选择文件夹」对话框：点文件夹选该目录，点文件选其所在目录；不自动打开/进 Explorer
+                        string dirToPick = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+                        if (!string.IsNullOrEmpty(dirToPick) && DialogSupport.SelectFolderInDialog(dlg, dirToPick, false))
+                            Program.DebugLog("[dialog] entry-folderpick " + dirToPick);
+                        return;
+                    }
+                    bool isDir = Directory.Exists(path);
+                    bool ok = isDir ? DialogSupport.Navigate(dlg, path) : DialogSupport.SelectInDialog(dlg, path, false);
+                    if (ok)
+                    {
+                        Program.DebugLog("[dialog] entry-" + (isDir ? "nav " : "select ") + path);
+                        return;
+                    }
                 }
             }
             if (LinkEntry.IsLink(path)) { _fnOpenLink(path); return; }
@@ -1444,6 +1555,8 @@ namespace HoverExplorer
             row.IsFav = isFav;
             // 文件夹分组（目录快照）的条目不显示星标按钮
             row.ShowStar = group == null || string.IsNullOrEmpty(group.Folder);
+            // 文件夹分组条目（列表模式）：显示重命名/删除按钮，与文件列表行一致；普通收藏行保持只读
+            row.AllowDelete = group != null && !string.IsNullOrEmpty(group.Folder);
             row.TriggerBandEnabled = isFav;
             row.Index = index;
             row.Font = font;
@@ -1455,7 +1568,7 @@ namespace HoverExplorer
             row.IsLinkRow = LinkEntry.IsLink(path);
             row.SubFont = subFont;
             row.Selected = _selectedPaths.Contains(path);
-            row.ReadOnly = true;
+            row.ReadOnly = !row.AllowDelete;
             row.SizeFont = subFont;
             row.IsDir = Directory.Exists(path);
             row.Exists = row.IsDir || File.Exists(path);
@@ -1637,6 +1750,7 @@ namespace HoverExplorer
             row.CopyClicked += delegate { try { string p = P(); Clipboard.SetText(LinkEntry.IsLink(p) ? LinkEntry.Url(p) : p); _fnToast(I18n.T("copied")); } catch { } };
             row.PinClicked += delegate { string p = P(); if (!LinkEntry.IsLink(p)) Program.TogglePin(p); };
             row.RenameClicked += delegate { _fnBeginEntryRename(row); };
+            row.DeleteClicked += delegate { _fnDeleteGroupEntry(row); };
             row.Hooked = true;
             }
             return row;
@@ -1802,12 +1916,35 @@ namespace HoverExplorer
             row.CopyClicked += delegate { try { Clipboard.SetText(LinkEntry.IsLink(path) ? LinkEntry.Url(path) : path); _fnToast(I18n.T("copied")); } catch { } };
             row.PinClicked += delegate { if (!LinkEntry.IsLink(path)) Program.TogglePin(path); };
             row.RenameClicked += delegate { _fnBeginEntryRename(row); };
+            row.DeleteClicked += delegate { _fnDeleteGroupEntry(row); };
             return row;
         }
 
-        // 拖放落点处理：row=null 落在空白列表区（追加到末尾）；row=具体行（插入到该行位置）
-        private void _fnDropRow(EntryRow targetRow, DragEventArgs e, FavoriteGroup group = null)
+        // 删除文件夹分组的条目（列表行删除按钮）：确认后回收站删除实际文件/文件夹（Ctrl+Z 可撤销），
+        // 与文件列表行删除同语义；同时从分组快照里移除该条目
+        private void _fnDeleteGroupEntry(EntryRow row)
         {
+            if (row == null || row.IsDisposed) return;
+            string p = row.Full;
+            if (string.IsNullOrEmpty(p) || LinkEntry.IsLink(p)) return;
+            if (!File.Exists(p) && !Directory.Exists(p)) return;
+            var g = row.Group;
+            if (g == null || string.IsNullOrEmpty(g.Folder)) return;   // 仅文件夹分组条目可删
+            bool yes = MessageBox.Show(this, I18n.T("delete_confirm", 1), I18n.T("delete_title"),
+                MessageBoxButtons.YesNo) == DialogResult.Yes;
+            if (!yes) return;
+            if (PreviewForm.RecycleFile(p))
+            {
+                Program.DebugLog("[entry] group-entry recycled " + p);
+                g.Items.RemoveAll(x => string.Equals(x, p, StringComparison.OrdinalIgnoreCase));
+                _dirty = true; _fnSave();
+                RefreshGroupList();
+            }
+            else { try { System.Media.SystemSounds.Beep.Play(); } catch { } }
+        }
+
+        // 拖放落点处理：row=null 落在空白列表区（追加到末尾）；row=具体行（插入到该行位置）
+        private void _fnDropRow(EntryRow targetRow, DragEventArgs e, FavoriteGroup group = null)        {
             var rd = e.Data.GetData(DragFmtRow) as RowDragData;
             if (rd == null || rd.Paths.Count == 0) return;
             var grp = group ?? CurrentGroup();
@@ -2056,7 +2193,9 @@ namespace HoverExplorer
                 BackColor = Config.ListBg,
                 ForeColor = Config.ListFg,
                 BorderStyle = BorderStyle.FixedSingle,
-                Location = row.Location,
+                // 行在滚动容器内，row.Location 是容器内坐标；输入框加在窗体上，
+                // 必须经屏幕坐标换算成窗体坐标（含滚动偏移），否则会错位到别的行
+                Location = PointToClient(row.PointToScreen(Point.Empty)),
                 Size = new Size(row.Width, Math.Max(22, row.Height)),
                 Text = row.Name,
             };
@@ -2533,6 +2672,22 @@ namespace HoverExplorer
             return row.TriggerBandEnabled ? row.InTriggerBand(p) : (p.X >= 0 && p.X < row.Width);
         }
 
+        // 对话框场景点击文件夹分组标题：让对话框进入该分组对应的文件夹（不打开文件/ Explorer）
+        internal void ActivateFolderGroup(GroupHeader h)
+        {
+            if (h == null || h.Virtual || h.Group == null || string.IsNullOrEmpty(h.Group.Folder)) return;
+            IntPtr dlg = DialogSupport.ResolveTargetDialog(DialogHwnd);
+            DialogHwnd = dlg;
+            if (dlg == IntPtr.Zero) { _fnToast(I18n.T("dlg_gone")); return; }
+            string folder = h.Group.Folder;
+            if (!Directory.Exists(folder)) { _fnToast(I18n.T("dlg_fill_none")); return; }
+            bool ok = DialogSupport.IsFolderDialog(dlg)
+                ? DialogSupport.SelectFolderInDialog(dlg, folder, false)
+                : DialogSupport.Navigate(dlg, folder);
+            LinkEntry.Diag("[dlg-fill] folder-group " + folder + " ok=" + ok + " dlg=0x" + dlg.ToString("X"));
+            _fnToast(I18n.T(ok ? "dlg_fill_ok" : "dlg_fill_fail"));
+        }
+
         // ---- 文件夹分组标题悬停：延时弹出该文件夹的级联列表（与行悬停同延时）----
         internal void HoverFolderGroupHeader(GroupHeader h)
         {
@@ -2563,6 +2718,24 @@ namespace HoverExplorer
             if (_grpHoverTimer != null) _grpHoverTimer.Stop();
             _grpHoverHeader = null;
         }
+
+        // 拖文件到文件夹分组标题上：立即弹出该文件夹的级联列表（等价悬停延时到点），
+        // 文件可继续拖进弹出的列表及其子级联，直接落在子文件夹上完成移动/复制
+        internal void ShowFolderGroupDropCascade(GroupHeader h)
+        {
+            if (h == null || h.IsDisposed || h.Virtual || h.Group == null || string.IsNullOrEmpty(h.Group.Folder)) return;
+            string folder = h.Group.Folder;
+            if (!Directory.Exists(folder)) return;
+            if (!string.Equals(_dropCascadeDir ?? "", folder, StringComparison.OrdinalIgnoreCase))
+            {
+                _dropCascadeDir = folder;
+                var ra = h.RectangleToScreen(h.ClientRectangle);
+                Program.ShowEntrySubList(new Point(ra.Right, ra.Top), folder, ra);
+            }
+            _fnScheduleSubListCloseHeader(h);
+        }
+
+        private string _dropCascadeDir;   // 拖放级联去重：同一次拖动只在进入标题时弹一次
 
         private void _fnClosePreviewForm()
         {
@@ -2933,6 +3106,7 @@ namespace HoverExplorer
                 _watchTimer.Tick += (s, e2) =>
                 {
                     if (!Visible) { _watchTimer.Stop(); return; }
+                    _fnSyncDialogSceneTitle();  // 固定列表常驻时对话框可能后开/先关，顺带同步标题下划线
                     _fnClearStaleRowHover();   // 快速扫过行时兜底清掉残留悬停态
                     if (_pinned) return;   // 固定后不自动关（与文件列表图钉一致）
                     // 行内重命名中不自动关：鼠标可能移开列表，焦点在编辑框
@@ -3379,9 +3553,11 @@ namespace HoverExplorer
         public Image TileIcon;           // tile 实际图标（链接在图标模式复用 LinkAssets 图片）
         public bool ShowTileName;        // 小图标=true，极简=false
         public bool ShowStar = true;     // 文件夹分组的条目不显示星标按钮（目录快照，无需收藏开关）
+        public bool AllowDelete;         // 文件夹分组的条目显示删除按钮（回收站删除，与文件列表行一致）
         internal event EventHandler BandLineDragging;
         internal event EventHandler BandLineDragged;
         public event EventHandler StarToggled;
+        public event EventHandler DeleteClicked;
         public event EventHandler CopyClicked;
         public event EventHandler PinClicked;
         public event EventHandler RenameClicked;
@@ -3390,7 +3566,7 @@ namespace HoverExplorer
         private bool _bandDragging;
 
         private static readonly Color StarLit = ColorTranslator.FromHtml("#f0b429");
-        private readonly Label _btnRename, _btnCopy, _btnPin, _btnStar;
+        private readonly Label _btnRename, _btnCopy, _btnPin, _btnStar, _btnDel;
 
         public EntryRow()
         {
@@ -3407,6 +3583,8 @@ namespace HoverExplorer
             _btnCopy.Click += delegate { var h = CopyClicked; if (h != null) h(this, EventArgs.Empty); };
             _btnPin.Click += delegate { var h = PinClicked; if (h != null) h(this, EventArgs.Empty); };
             _btnStar.Click += delegate { var h = StarToggled; if (h != null) h(this, EventArgs.Empty); };
+            _btnDel = _fnMakeBtn(PreviewForm.TrashIcon(Config.ListFg), I18n.T("delete"));
+            _btnDel.Click += delegate { var h = DeleteClicked; if (h != null) h(this, EventArgs.Empty); };
         }
 
         // 按钮创建：18×18 贴行右缘排布（星标·重命名·复制·固定），悬停由行级 OnMouseEnter 统一显隐
@@ -3434,6 +3612,7 @@ namespace HoverExplorer
             if (_btnRename != null) _btnRename.Image = PreviewForm.EditIcon(Config.ListFg);
             if (_btnCopy != null) _btnCopy.Image = PreviewForm.CopyIcon(Config.ListFg);
             if (_btnPin != null) _btnPin.Image = PreviewForm.PinLaunchIcon(false, Config.ListFg);
+            if (_btnDel != null) _btnDel.Image = PreviewForm.TrashIcon(Config.ListFg);
             _fnSyncStarBtn();
         }
 
@@ -3483,10 +3662,22 @@ namespace HoverExplorer
             base.OnResize(e);
             if (IsIconTile) return;
             int right = TriggerBandEnabled ? BandX - Dpi.S(4) : Width;
-            if (_btnPin != null) _btnPin.Left = right - Dpi.S(20);
-            if (_btnCopy != null) _btnCopy.Left = right - Dpi.S(40);
-            if (_btnRename != null) _btnRename.Left = right - Dpi.S(60);
-            if (_btnStar != null) _btnStar.Left = right - Dpi.S(80);
+            if (AllowDelete)
+            {
+                // 文件夹分组行：与文件列表行一致的重命名-复制路径-桌面卡片-删除（从左到右）
+                if (_btnRename != null) _btnRename.Left = right - Dpi.S(80);
+                if (_btnCopy != null) _btnCopy.Left = right - Dpi.S(60);
+                if (_btnPin != null) _btnPin.Left = right - Dpi.S(40);
+                if (_btnDel != null) _btnDel.Left = right - Dpi.S(20);
+            }
+            else
+            {
+                // 普通收藏行：星标-重命名-复制路径-桌面卡片
+                if (_btnPin != null) _btnPin.Left = right - Dpi.S(20);
+                if (_btnCopy != null) _btnCopy.Left = right - Dpi.S(40);
+                if (_btnRename != null) _btnRename.Left = right - Dpi.S(60);
+                if (_btnStar != null) _btnStar.Left = right - Dpi.S(80);
+            }
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -3509,6 +3700,7 @@ namespace HoverExplorer
             foreach (var b in new[] { _btnRename, _btnCopy, _btnPin }) b.BackColor = BackColor;
             foreach (var b in new[] { _btnRename, _btnCopy, _btnPin }) b.Visible = true;
             if (_btnStar != null) { _btnStar.BackColor = BackColor; _btnStar.Visible = ShowStar; }
+            if (_btnDel != null) { _btnDel.BackColor = BackColor; _btnDel.Visible = AllowDelete; }
             if (ReadOnly && !IsLinkRow) _btnRename.Visible = false;   // 链接行始终可改文本
             if (IsLinkRow) _btnPin.Visible = false;
             _fnSyncStarBtn();
@@ -3551,13 +3743,16 @@ namespace HoverExplorer
             if (IsIconTile) return;
             // 移到子按钮上父级同样收到 MouseLeave（子控件是独立窗口）：光标仍在按钮区内整组保留
             if (!_fnCursorOnButtons())
-                foreach (var b in new[] { _btnRename, _btnCopy, _btnPin, _btnStar }) b.Visible = false;
+                foreach (var b in Btns) b.Visible = false;
         }
+
+        // 行内悬停按钮全集（星标与删除互斥，不会同时出现）
+        private Control[] Btns { get { return new[] { _btnRename, _btnCopy, _btnPin, _btnStar, _btnDel }; } }
 
         private bool _fnCursorOnButtons()
         {
             var pt = Cursor.Position;
-            foreach (var b in new[] { _btnRename, _btnCopy, _btnPin, _btnStar })
+            foreach (var b in Btns)
             {
                 if (b == null || !b.Visible) continue;
                 if (b.RectangleToScreen(b.ClientRectangle).Contains(pt)) return true;
@@ -3569,7 +3764,7 @@ namespace HoverExplorer
 
         internal bool AnyButtonVisible()
         {
-            foreach (var b in new[] { _btnRename, _btnCopy, _btnPin, _btnStar })
+            foreach (var b in Btns)
                 if (b != null && b.Visible) return true;
             return false;
         }
@@ -3578,7 +3773,7 @@ namespace HoverExplorer
         internal void ClearHover()
         {
             BackColor = BaseColor;
-            foreach (var b in new[] { _btnRename, _btnCopy, _btnPin, _btnStar })
+            foreach (var b in Btns)
                 if (b != null) b.Visible = false;
         }
 
@@ -3622,20 +3817,27 @@ namespace HoverExplorer
                 }
             }
             // 名称限制在行宽内，过长中间省略；DrawString 抗锯齿（TextRenderer 在双缓冲位图上 ClearType 退化出锯齿）
+            // 对话框场景仅真实文件/文件夹加下划线；链接等非文件/文件夹条目不加
+            bool inDlg = DialogSupport.IsInDialogScene();
+            bool underline = inDlg && Exists && !IsLinkRow;
+            Font nameFont = underline ? TextPaint.Underline(Font) : Font;
             float nameX = Dpi.S(26);
             float availW = textRight - nameX - Dpi.S(6);
-            var displayName = availW > 20 ? RowLabel.MidEllipsis(g, Name, Font, availW) : Name;
+            var displayName = availW > 20 ? RowLabel.MidEllipsis(g, Name, nameFont, availW) : Name;
             g.SetClip(new RectangleF(nameX, 0, Math.Max(1, textRight - nameX - Dpi.S(6)), Height));
             int hit = string.IsNullOrEmpty(Highlight) ? -1 :
                 displayName.IndexOf(Highlight, StringComparison.OrdinalIgnoreCase);
             if (IsLinkRow)
             {
-                // 链接文本：强调色 + 自绘下划线（省略号出现时下划线仍贴合文字宽度）
+                // 链接文本：强调色 + 自绘下划线（对话框场景下链接非文件/文件夹，不画下划线）
                 float ly = (Height - Font.Height) / 2f;
                 using (var b = new SolidBrush(Config.ListAc)) g.DrawString(displayName, Font, b, nameX, ly);
-                float tw = g.MeasureString(displayName, Font, int.MaxValue, StringFormat.GenericTypographic).Width - 1;
-                using (var p = new Pen(Config.ListAc, 1f))
-                    g.DrawLine(p, nameX, ly + Font.Height - 2.5f, nameX + tw, ly + Font.Height - 2.5f);
+                if (!inDlg)
+                {
+                    float tw = g.MeasureString(displayName, Font, int.MaxValue, StringFormat.GenericTypographic).Width - 1;
+                    using (var p = new Pen(Config.ListAc, 1f))
+                        g.DrawLine(p, nameX, ly + Font.Height - 2.5f, nameX + tw, ly + Font.Height - 2.5f);
+                }
             }
             else if (hit >= 0)
             {
@@ -3644,14 +3846,14 @@ namespace HoverExplorer
                 string pre = displayName.Substring(0, hit);
                 string mid = displayName.Substring(hit, Highlight.Length);
                 string post = displayName.Substring(hit + Highlight.Length);
-                using (var b = new SolidBrush(ForeColor)) { g.DrawString(pre, Font, b, x, y); x += g.MeasureString(pre, Font).Width; }
-                using (var f = new Font(Font, FontStyle.Bold))
+                using (var b = new SolidBrush(ForeColor)) { g.DrawString(pre, nameFont, b, x, y); x += g.MeasureString(pre, nameFont).Width; }
+                using (var f = new Font(Font, underline ? FontStyle.Bold | FontStyle.Underline : FontStyle.Bold))
                 using (var b = new SolidBrush(Config.Accent)) { g.DrawString(mid, f, b, x, y); x += g.MeasureString(mid, f).Width; }
-                using (var b = new SolidBrush(ForeColor)) g.DrawString(post, Font, b, x, y);
+                using (var b = new SolidBrush(ForeColor)) g.DrawString(post, nameFont, b, x, y);
             }
             else
             {
-                using (var b = new SolidBrush(ForeColor)) g.DrawString(displayName, Font, b, nameX, (Height - Font.Height) / 2);
+                using (var b = new SolidBrush(ForeColor)) g.DrawString(displayName, nameFont, b, nameX, (Height - nameFont.Height) / 2);
             }
             g.ResetClip();
         }
@@ -3693,6 +3895,7 @@ namespace HoverExplorer
                 float ny = pad + iconAreaH;
                 // 小图标单行名称：用元信息小字号 + NoWrap，过长按中间省略（与 WinUI 单行截断一致）
                 var f = SubFont ?? Font;
+                if (Exists && !IsLinkRow && DialogSupport.IsInDialogScene()) f = TextPaint.Underline(f);
                 string shown = RowLabel.MidEllipsis(g, Name, f, Width - pad * 2);
                 using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
                     FormatFlags = StringFormatFlags.NoWrap })

@@ -46,7 +46,6 @@ namespace HoverExplorer
         private Timer _badgeDragTimer;   // 拖拽悬停徽标 ~400ms → 弹簧展开文件夹列表
         private PreviewForm _filePreview; // file 卡徽章悬停弹出的内容预览
         private Timer _fileHoverTimer;   // 该预览的轮询关闭
-        private Timer _panelWatchTimer;  // 卡片弹出的文件夹列表轮询：鼠标离开 卡片∪面板 → 收起
         private PreviewForm _textPreview;
         private bool _textDirty;
 
@@ -170,8 +169,17 @@ namespace HoverExplorer
                 _fileDragArmed = false;
                 if (e.Button == MouseButtons.Left)
                 {
-                    if (_badgeDown && !_moved && _badgeRect.Contains(e.Location))
-                    { if (_isText) _fnPaste(); else Run(); }
+                    bool onBadge = _badgeDown && !_moved && _badgeRect.Contains(e.Location);
+                    bool bodyClick = !_badgeDown && !_moved && (Control.ModifierKeys & Keys.Control) == 0;
+                    if (onBadge)
+                    {
+                        if (!_fnTryDialogPick()) { if (_isText) _fnPaste(); else Run(); }
+                    }
+                    else if (bodyClick)
+                    {
+                        // 文件对话框场景：点卡片本体也走对话框；非对话框场景内部不命中、保持原本体点击行为
+                        _fnTryDialogPick();
+                    }
                     _badgeDown = false;
                     if (_moved) Program.UpdatePinPos(_item.Kind, _item.Path, Left, Top);
                     _moved = false;
@@ -189,7 +197,6 @@ namespace HoverExplorer
                 if (_badgeTimer != null) { _badgeTimer.Stop(); _badgeTimer.Dispose(); _badgeTimer = null; }
                 if (_badgeDragTimer != null) { _badgeDragTimer.Stop(); _badgeDragTimer.Dispose(); _badgeDragTimer = null; }
                 if (_fileHoverTimer != null) { _fileHoverTimer.Stop(); _fileHoverTimer.Dispose(); _fileHoverTimer = null; }
-                if (_panelWatchTimer != null) { _panelWatchTimer.Stop(); _panelWatchTimer.Dispose(); _panelWatchTimer = null; }
                 _fnCloseFilePreview();
             };
 
@@ -243,6 +250,9 @@ namespace HoverExplorer
             _fnApplyPaletteColors();
             _fnRender();
         }
+
+        // 对话框打开/关闭瞬间只重绘卡片（标题下划线即时生效，不重算配色/布局）
+        internal void RefreshDialogScene() { _fnRender(); }
 
         public int PaletteIndex { get { return _paletteIndex; } }
 
@@ -499,28 +509,12 @@ namespace HoverExplorer
             _badgeTimer.Start();
         }
 
-        // 文件夹卡：卡片下方（与卡片左对齐）弹文件夹列表；离开 卡片∪面板 后收起
+        // 文件夹卡：卡片侧旁弹文件夹列表；关闭完全交给主循环 MaybeClose，与桌面一级列表同一套规则：
+        // KeepOnLeave 关闭时离开 卡片∪面板 按 CloseDelay 收起；开启时纯一级列表离开仍自动关，
+        // 只有二级子列表/列表内预览保持到点击外部位置（卡片直接弹出的文件预览同样在离开时自动关）
         private void _fnOpenFolderList()
         {
             Program.ShowCardFolderList(this, _path);
-            if (_panelWatchTimer == null)
-            {
-                int miss = 0;   // 连续两次采样（≈1s）不在 卡片∪面板 才收：从卡片移向列表跨缝隙时不误关
-                _panelWatchTimer = new Timer { Interval = 500 };
-                _panelWatchTimer.Tick += (s, e) =>
-                {
-                    if (IsDisposed) { _panelWatchTimer.Stop(); return; }
-                    if (_fnCardContainsCursor()) { miss = 0; return; }
-                    NativeMethods.POINT pt; NativeMethods.GetCursorPos(out pt);
-                    if (PopupForm.InAnyHoverPanelOrPreview(pt.X, pt.Y)) { miss = 0; return; }
-                    if (++miss < 2) return;
-                    miss = 0;
-                    _panelWatchTimer.Stop();
-                    Program.CloseHoverPanels();
-                };
-            }
-            _panelWatchTimer.Stop();
-            _panelWatchTimer.Start();
         }
 
         // file 卡徽章悬停：内容预览（图片/媒体/文本等走 PreviewProvider 全链路）
@@ -785,10 +779,11 @@ namespace HoverExplorer
                 using (var br = new SolidBrush(_badgeFg))
                     g.DrawString(_ext, _badgeFont, br, _badgeRect, sf);
 
-                // 名字
+                // 名字（文件对话框场景下加下划线，提示点击可填入/进入对话框）
+                Font nameFont = _isFile && DialogSupport.IsInDialogScene() ? TextPaint.Underline(_nameFont) : _nameFont;
                 using (var sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
                 using (var br = new SolidBrush(_fg))
-                    g.DrawString(_name, _nameFont, br, _nameRect, sf);
+                    g.DrawString(_name, nameFont, br, _nameRect, sf);
 
                 // 副标题（仅悬停时显示）
                 if (_subVisible)
@@ -871,6 +866,41 @@ namespace HoverExplorer
 
         // _fnTypeColor 已移除（类型色机制取消，色条/徽章统一用配色字段）
 
+        // 文件/选文件夹对话框打开期间点击卡片：文件夹卡让对话框进入该目录，文件卡进入所在目录并填入文件名。
+        // 返回 true 表示本次点击已由对话框场景消费（即便写入失败也不再回退 Process.Start / Explorer）。
+        private bool _fnTryDialogPick()
+        {
+            if (_isText || _item.Kind == "text") return false;
+            IntPtr dlg = IntPtr.Zero;
+            try
+            {
+                dlg = DialogSupport.ResolveTargetDialog(IntPtr.Zero);
+                if (dlg == IntPtr.Zero) return false;
+
+                bool ok = false;
+                if (DialogSupport.IsFolderDialog(dlg))
+                {
+                    string pickDir = (_isDir || Directory.Exists(_path)) ? _path : Path.GetDirectoryName(_path);
+                    ok = !string.IsNullOrEmpty(pickDir) && DialogSupport.SelectFolderInDialog(dlg, pickDir, false);
+                }
+                else if (_isDir || Directory.Exists(_path))
+                {
+                    ok = DialogSupport.Navigate(dlg, _path);
+                }
+                else if (File.Exists(_path))
+                {
+                    ok = DialogSupport.SelectInDialog(dlg, _path, false);
+                }
+                LinkEntry.Diag("[dlg-card] click isDir=" + (_isDir || Directory.Exists(_path))
+                    + " ok=" + ok + " path=" + _path + " dlg=0x" + dlg.ToString("X"));
+            }
+            catch (Exception ex)
+            {
+                Program.DebugLog("[pincard] dialog-pick fail " + ex.Message);
+            }
+            return dlg != IntPtr.Zero;
+        }
+
         private void Run()
         {
             try
@@ -881,7 +911,9 @@ namespace HoverExplorer
                     Program.ShowBalloon("HoverExplorer", I18n.T("card_copied"));
                     return;
                 }
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(_item.Path) { UseShellExecute = true });
+                if (_fnTryDialogPick()) return;
+                if (Directory.Exists(_item.Path)) Program.OpenFolderExternal(_item.Path);
+                else System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(_item.Path) { UseShellExecute = true });
             }
             catch (Exception ex) { Program.DebugLog("[pincard] run fail " + _item.Kind + " " + _item.Path + " " + ex.Message); }
         }

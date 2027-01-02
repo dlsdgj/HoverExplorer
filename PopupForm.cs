@@ -711,6 +711,68 @@ namespace HoverExplorer
     {
     }
 
+    // 音频详细信息区右侧的垂直音量条：上=大声；点击/纵向拖动调值（细轨道+圆形滑块）。
+    // 滚轮不在此处理：WheelFilter 全局接管音频窗滚轮=调音量，两处最终都写 Config.PreviewVolume。
+    internal class AudioVBar : Control
+    {
+        public Color Accent = Color.FromArgb(235, 195, 90);
+        public Color Dim = Color.FromArgb(160, 148, 132);   // 暗部轨道：深色信息区上也要可辨
+        public double Value = 0.8;   // 0-1
+        public event Action<double> Changed;
+
+        public AudioVBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            Size = new Size(18, 80);
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int cx = Width / 2;
+            int pad = Dpi.S(9);
+            int top = pad, bot = Math.Max(top + 1, Height - pad);
+            int h = Math.Max(1, bot - top);
+            double v = Math.Max(0.0, Math.Min(1.0, Value));
+            int ty = bot - (int)Math.Round(h * v);
+            using (var p = new Pen(Dim, Dpi.F(3f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                g.DrawLine(p, cx, top, cx, bot);
+            if (ty < bot)
+                using (var p = new Pen(Accent, Dpi.F(3f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    g.DrawLine(p, cx, ty, cx, bot);
+            using (var b = new SolidBrush(Color.White))
+                g.FillEllipse(b, cx - Dpi.S(5), ty - Dpi.S(5), Dpi.S(10), Dpi.S(10));
+        }
+
+        private void SetFromY(int y)
+        {
+            int pad = Dpi.S(9);
+            int h = Math.Max(1, Height - pad * 2);
+            double v = 1.0 - (double)(y - pad) / h;
+            if (v < 0) v = 0;
+            if (v > 1) v = 1;
+            if (Math.Abs(v - Value) < 0.005) return;
+            Value = v;
+            Invalidate();
+            var ch = Changed; if (ch != null) ch(v);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { try { Capture = true; } catch { } SetFromY(e.Y); }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && Capture) SetFromY(e.Y);
+            base.OnMouseMove(e);
+        }
+    }
+
     // 自管偏移滚动：viewport（本体，固定可视区）+ content（内容层，容纳全部行，Y=-offset 偏移）。
     // 不用 AutoScroll：隐藏原生滚动条（ShowScrollBar）会断掉 Scroll 事件链路（滑块钉在顶部不动），
     // 且每次滚动布局反复显隐滚动条造成卡顿。滚轮走 OnMouseWheel + 15ms 缓动动画（平滑滚动）。
@@ -1489,59 +1551,66 @@ namespace HoverExplorer
             return Program.InnerRect(ClientRectangle, true);
         }
 
-        private static List<string> SplitTileName(Graphics g, string s, Font f, float maxW, int maxLines)
-        {
-            var res = new List<string>();
-            if (string.IsNullOrEmpty(s)) return res;
-            if (maxLines <= 1 || TextRenderer.MeasureText(g, s, f, _measureMax, _measureFlags).Width <= maxW)
-            {
-                res.Add(MidEllipsis(g, s, f, maxW));
-                return res;
-            }
-            // 二分找第一行最长可容纳前缀（避免逐字 MeasureText 拖慢大列表首绘）
-            int lo = 1, hi = s.Length - 1, cut = 0;
-            while (lo <= hi)
-            {
-                int mid = (lo + hi) / 2;
-                if (TextRenderer.MeasureText(g, s.Substring(0, mid), f, _measureMax, _measureFlags).Width <= maxW)
-                { cut = mid; lo = mid + 1; }
-                else hi = mid - 1;
-            }
-            if (cut < 1) { res.Add(MidEllipsis(g, s, f, maxW)); return res; }
-            res.Add(s.Substring(0, cut));
-            res.Add(MidEllipsis(g, s.Substring(cut), f, maxW));
-            return res;
-        }
-
         private void DrawTile(Graphics g)
         {
             EnsureTileThumb();
             Rectangle r = ClientRectangle;
-            int iconH = Program.IconZoneHeight(r);
-            Image img = TileThumb ?? Icon;
+            // 先铺纯色卡片遮住背景图条纹：缩略图等比完整显示（contain），留白处即卡片底色，绝不裁切。
+            // 不透明度可由设置「图标背景透明度」调低，透出列表背景图
+            Color baseC = OrigBg.A > 0 ? OrigBg : Config.ListBg;
+            int tileAlpha = Math.Max(0, Math.Min(255, Config.IconTileBgAlpha));
+            if (tileAlpha < 255) baseC = Color.FromArgb(tileAlpha, baseC);
+            using (var bg = new SolidBrush(baseC)) g.FillRectangle(bg, r);
             Rectangle cover = Rectangle.Empty;
+            Image img = TileThumb;
             if (img != null)
             {
-                int pad = Dpi.S(4);
+                int pad = Dpi.S(2);
                 int boxW = Math.Max(1, r.Width - pad * 2);
-                int boxH = Math.Max(1, iconH - Dpi.S(2));
-                float sc = Math.Min((float)boxW / img.Width, (float)boxH / img.Height);
+                int boxH = Math.Max(1, r.Height - pad * 2);
+                // 不放大：小图标（文件夹等）保持原始清晰度；真正的缩略图按 TileThumbPx 取到格子尺寸
+                float sc = Math.Min(1f, Math.Min((float)boxW / img.Width, (float)boxH / img.Height));
                 int dw = Math.Max(1, (int)Math.Round(img.Width * sc));
                 int dh = Math.Max(1, (int)Math.Round(img.Height * sc));
-                var dest = new Rectangle(r.Left + (r.Width - dw) / 2, r.Top + (iconH - dh) / 2, dw, dh);
+                cover = new Rectangle(r.Left + (r.Width - dw) / 2, r.Top + (r.Height - dh) / 2, dw, dh);
                 var oldInt = g.InterpolationMode;
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.DrawImage(img, dest);
+                g.DrawImage(img, cover);
                 g.InterpolationMode = oldInt;
-                cover = dest;
             }
-            // 视频文件：封面顶部叠加时长角标（后台读 Shell 属性，缓存后绘制；读不到不画）
+            else if (Icon != null)
+            {
+                // 非图片/缩略图还没到：居中小图标顶上
+                int isz = Math.Max(1, Math.Min(Dpi.S(36), Math.Min(r.Width, r.Height) / 2));
+                var ir = new Rectangle(r.Left + (r.Width - isz) / 2, r.Top + (r.Height - isz) / 2, isz, isz);
+                var oldInt = g.InterpolationMode;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(Icon, ir);
+                g.InterpolationMode = oldInt;
+                cover = ir;
+            }
+            // 视频文件：缩略图左上角叠加时长角标（后台读 Shell 属性，缓存后绘制；读不到不画）
             if (!cover.IsEmpty && IsVideoFile())
             {
                 EnsureTileDuration();
                 string dur;
                 lock (_tileDurLock) _tileDurCache.TryGetValue(Full ?? "", out dur);
                 if (!string.IsNullOrEmpty(dur)) DrawTileDurationBadge(g, cover, dur);
+            }
+            // 卡片底/缩略图盖住了 OnPaintBackground 的高亮卡片：悬停/选中时在最上层补淡色 + 描边
+            bool highlighted = BackColor.A > 0 && OrigBg.A > 0 && BackColor != OrigBg;
+            if (highlighted)
+            {
+                using (var tint = new SolidBrush(Color.FromArgb(55, BackColor)))
+                    g.FillRectangle(tint, r);
+                var hr = new RectangleF(1, 1, Math.Max(0, r.Width - 2), Math.Max(0, r.Height - 2));
+                if (hr.Width > 0 && hr.Height > 0)
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var path = RoundRect(hr, 8f))
+                    using (var pen = new Pen(Color.FromArgb(220, Config.ListAc), Dpi.F(2)))
+                        g.DrawPath(pen, path);
+                }
             }
             // 悬停时淡淡描出当前生效的大图标触发区，提示"停在这里才预览/展开"
             if (ShowIndex)
@@ -1556,21 +1625,26 @@ namespace HoverExplorer
                         g.DrawPath(pen, path);
                 }
             }
-            // 名称最多两行居中；大小/日期等信息留给悬停 tooltip，避免瓦片被撑高
+            // 名称叠印在封面底部：一行中间省略 + 半透明渐变底，不再单独占瓦片高度
             if (Config.IconPreviewShowNames)
             {
-                int nameY = r.Top + iconH + Dpi.S(2);
-                int textW = Math.Max(8, r.Width - Dpi.S(4));
-                float lh = Font.GetHeight(g);
-                var lines = SplitTileName(g, Name, Font, textW, 2);
-                using (var b = new SolidBrush(ForeColor))
-                {
-                    for (int i = 0; i < lines.Count; i++)
-                    {
-                        float lw = TextRenderer.MeasureText(g, lines[i], Font, _measureMax, _measureFlags).Width;
-                        g.DrawString(lines[i], Font, b, r.Left + (r.Width - lw) / 2f, nameY + i * lh, StringFormat.GenericTypographic);
-                    }
-                }
+                int bandH = Math.Min(r.Height, Math.Max(Dpi.S(18), (int)Math.Ceiling(Font.GetHeight(g)) + Dpi.S(6)));
+                var band = new Rectangle(r.Left, r.Bottom - bandH, r.Width, bandH);
+                using (var br = new LinearGradientBrush(band,
+                    Color.FromArgb(0, 12, 12, 14), Color.FromArgb(195, 12, 12, 14), LinearGradientMode.Vertical))
+                    g.FillRectangle(br, band);
+                int reserve = (TileCheckHover || Selected) ? Dpi.S(24) : 0;   // 右下角复选框别压住名字
+                Font nameFont = TitleDialogFont();
+                string s = MidEllipsis(g, Name, nameFont, Math.Max(Dpi.S(8), r.Width - Dpi.S(10) - reserve));
+                float lh = nameFont.GetHeight(g);
+                // 图标模式下文件名在可用宽度内水平居中（有复选框时避让右侧保留区）
+                float tw = g.MeasureString(s, nameFont, int.MaxValue, StringFormat.GenericTypographic).Width;
+                float nameX = r.Left + Math.Max(Dpi.S(2), (r.Width - reserve - tw) / 2f);
+                var oldClip = g.Clip;
+                g.SetClip(new Rectangle(r.Left, band.Top, Math.Max(1, r.Width - reserve), bandH));
+                using (var b = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
+                    g.DrawString(s, nameFont, b, nameX, r.Bottom - bandH + (bandH - lh) / 2f, StringFormat.GenericTypographic);
+                g.Clip = oldClip;
             }
             // 悬停/已勾选：右下角复选框（样式与行首复选框一致）
             if (TileCheckHover || Selected) DrawTileCheck(g);
@@ -1695,6 +1769,13 @@ namespace HoverExplorer
                 using (var hb = new SolidBrush(BatchBad ? BatchBadFg() : Color.FromArgb(253, 224, 71)))
                     g.DrawString(nw, f, hb, x, y + lh, StringFormat.GenericTypographic);
             }
+        }
+
+        // 对话框场景标题字体：仅真实文件/文件夹加下划线（其余条目不显示）
+        private Font TitleDialogFont()
+        {
+            return DialogSupport.IsInDialogScene() && (IsDir || (!string.IsNullOrEmpty(Full) && File.Exists(Full)))
+                ? TextPaint.Underline(Font) : Font;
         }
 
         // 名称单行中间省略："前半…后半"（Finder 风格，左 60% 右 40%），二分找最大保留字符数
@@ -1859,11 +1940,12 @@ namespace HoverExplorer
                     {
                         TextPaint.Begin(g);
                         var sf = StringFormat.GenericTypographic;
-                        float lh = Font.GetHeight(g);
+                        Font nameFont = TitleDialogFont();
+                        float lh = nameFont.GetHeight(g);
                         if (BatchNewName != null) DrawBatchName(g, textX, Math.Max(0, (Height - lh * 2) / 2), maxW);
                         else
                             using (var b = new SolidBrush(ForeColor))
-                                g.DrawString(MidEllipsis(g, Name, Font, maxW), Font, b, textX, (Height - lh) / 2, sf);
+                                g.DrawString(MidEllipsis(g, Name, nameFont, maxW), nameFont, b, textX, (Height - lh) / 2, sf);
                     }
                 }
                 return;
@@ -1917,11 +1999,12 @@ namespace HoverExplorer
                 {
                     TextPaint.Begin(e.Graphics);
                     var sf = StringFormat.GenericTypographic;
-                    float lh = Font.GetHeight(e.Graphics);
+                    Font nameFont = TitleDialogFont();
+                    float lh = nameFont.GetHeight(e.Graphics);
                     if (BatchNewName != null) DrawBatchName(e.Graphics, textX, Math.Max(0, (Height - lh * 2) / 2), maxW);
                     else
                         using (var b = new SolidBrush(ForeColor))
-                            e.Graphics.DrawString(MidEllipsis(e.Graphics, Name, Font, maxW), Font, b,
+                            e.Graphics.DrawString(MidEllipsis(e.Graphics, Name, nameFont, maxW), nameFont, b,
                                 textX, (float)Math.Round((Height - lh) / 2), sf);
                 }
             }
@@ -2463,6 +2546,7 @@ namespace HoverExplorer
         private WaveView _audioViz;
         private SpectrumView _spectrumViz;
         private AudioProgress _audioProgress;
+        private AudioVBar _audioVolBar;   // 详细信息区右侧垂直音量条（展开时可见）
         private AudioMeter _audioMeter;
         private WaveDecoder _waveDec;                          // 全量波形（MF 静默解码）
         private readonly float[] _waveData = new float[720];   // 环回渐进包络（解码失败时回退）
@@ -2470,9 +2554,9 @@ namespace HoverExplorer
         private Timer _audioUiTimer;
         private Panel _audioBody;
         private bool _audioCoverTipShown;   // 仅悬停封面图区才显示"拖入图片"提示
-        private bool _audioExpanded;
+        // 信息区常驻展开（原"详细信息"折叠头已移除，直接展开更直观）
+        private bool _audioExpanded = true;
         private static int AudioInfoH { get { return Dpi.S(74); } }
-        private Label _audioHeadBar;
         // V5 封面取色换肤：封面图 + 由主色派生的窗口底色/强调色/淡色
         private Image _audioCoverImg;
         private Color _audioSkinBg = Color.Empty, _audioSkinAc = Color.Empty, _audioSkinMu = Color.Empty, _audioSkinFaint = Color.Empty;
@@ -2482,7 +2566,7 @@ namespace HoverExplorer
         private RoundPlayButton _audioRoundPlay;
         private AudioChip _chipFormat, _chipSize;
         private Label _audioTimeCur, _audioTimeTot;
-        private static int HeadBarH { get { return Dpi.S(20); } }
+        // （信息区折叠头已移除，原 HeadBarH 一并无引用）
         // 操作栏空白处点击=seek、拖动=移动窗口：按下记录起点，超过阈值才进入系统移动
         private bool _audioBarDown;
         private bool _audioBarMoved;
@@ -3579,7 +3663,7 @@ namespace HoverExplorer
             BackColor = APvBg;
             _toolbar.BackColor = APvBg;
             _scrollPanel.BackColor = APvBg;
-            if (_audioHeadBar != null) { _audioHeadBar.BackColor = APvBg; _audioHeadBar.ForeColor = APvF2; }
+            // （配色已随 AudioInfoBody 背景统一刷新）
             if (_audioBody != null) _audioBody.BackColor = APvBg;
             // 文字背景必须透明：阴影画在信息区背景层，透明子控件才能取到（否则会切出直角）
             if (_audioNameLbl != null) { _audioNameLbl.BackColor = Color.Transparent; _audioNameLbl.ForeColor = APvFg; }
@@ -3948,23 +4032,6 @@ namespace HoverExplorer
             _toolbar.Controls.Add(_audioProgress);
 
 
-            // 信息区折叠头：横条按钮，点击展开/折叠详细信息
-            _audioHeadBar = new Label
-            {
-                Height = HeadBarH,
-                BackColor = APvBg,
-                ForeColor = APvMu,
-                Font = new Font(Config.FontName, 8.5f),
-                TextAlign = ContentAlignment.MiddleLeft,
-                Padding = new Padding(10, 0, 0, 0),
-                Cursor = Cursors.Hand,
-                Text = "▶ " + I18n.T("audio_details")
-            };
-            _scrollPanel.Controls.Add(_audioHeadBar);
-            _audioHeadBar.MouseDown += AudioBarDown;
-            _audioHeadBar.MouseMove += AudioBarMove;
-            _audioHeadBar.MouseUp += AudioBarUp;
-
             // 信息区统一自绘：阴影 + 封面画在背景层；文字/chip/倍速尺全部透明背景，
             // 压在阴影上也不会把阴影切出直角硬边（方案 3）。
             _audioBody = new AudioInfoBody { BackColor = APvBg };
@@ -4059,6 +4126,21 @@ namespace HoverExplorer
             // V4：倍速尺独立一行（全宽），放在信息区底部
             _audioRuler.Dock = DockStyle.None;
             _audioBody.Controls.Add(_audioRuler);
+            // 详细信息区右侧垂直音量条：展开时可见，点击/拖动调音量（滚轮也可全局调）
+            _audioVolBar = new AudioVBar
+            {
+                Accent = AAccent,
+                Dim = ADim,
+                BackColor = APvBg,
+                Value = Math.Max(0.0, Math.Min(1.0, Config.PreviewVolume / 100.0)),
+                Visible = false
+            };
+            double volInit = Config.PreviewVolume / 100.0;
+            _audioVolBar.Changed += delegate(double v) { SetAudioVolume((int)Math.Round(v * 100)); };
+            Tips.Set(_audioVolBar, I18n.T("audio_volume_tip", (int)Math.Round(volInit * 100)));
+            _audioBody.Controls.Add(_audioVolBar);
+            // Controls.Add 落在 z 序底部：先加入的全宽倍速行会盖住音量条，必须提到最上层
+            _audioVolBar.BringToFront();
             _scrollPanel.Controls.Add(_audioBody);
             _audioBody.Dock = DockStyle.None;
             _audioBody.Location = new Point(0, 0);
@@ -4112,6 +4194,10 @@ namespace HoverExplorer
             // 封面区及其中所有文字/控件统一开启拖放接收
             EnableAudioCoverDrop(_audioBody, this);
 
+            // 记忆音量应用到新会话；默认进入文件夹播放模式（列表折叠，滚轮改为调音量）
+            if (_audio != null) { try { _audio.Volume = Math.Max(0.0, Math.Min(1.0, Config.PreviewVolume / 100.0)); } catch { } }
+            EnterFolderMode();
+
             _audioUiTimer = new Timer { Interval = 40 };
             _audioUiTimer.Tick += delegate { UpdateAudioUi(); };
             _audioUiTimer.Start();
@@ -4119,36 +4205,21 @@ namespace HoverExplorer
             ApplyAudioSize(contentW);
         }
 
-        // 悬停展开/收起：高度在 34 与 34+信息区之间切换（向下展开）
-        private void SetAudioExpanded(bool on)
-        {
-            if (_audioExpanded == on) return;
-            _audioExpanded = on;
-            if (_audioHeadBar != null)
-                _audioHeadBar.Text = (on ? "▼ " : "▶ ") + I18n.T("audio_details");
-            UpdateAudioHeight();
-        }
-
-        // 高度统一管理：文件夹播放模式下信息区始终可见 + head 常驻 + 列表展开/折叠
+        // 高度统一管理：信息区常驻展开 + 列表展开/折叠（"详细信息"折叠头已移除）
         private void UpdateAudioHeight()
         {
-            int infoH;
+            int infoH = AudioInfoH;   // 常驻展开
             int listH = 0;
             if (_folderMode)
             {
-                infoH = _audioExpanded ? AudioInfoH : 0;   // 信息区可折叠（点击折叠/悬停展开）
                 listH = FolderListH();   // head(24) + 可选列表行
-            }
-            else
-            {
-                infoH = _audioExpanded ? AudioInfoH : 0;
             }
             // 倍速尺显隐随展开（V4：信息区底部独立一行）；先定显隐，再据此算高度。
             if (_audioRuler != null)
                 _audioRuler.Visible = _audioExpanded && Config.AudioSpeedToggle;
-            // 展开时按标题换行/封面/倍速行实际所需高度撑开信息区。
-            if (_audioExpanded && infoH > 0) infoH = Math.Max(infoH, CalcAudioInfoNeed());
-            int body = HeadBarH + infoH + listH;
+            // 按标题换行/封面/倍速行实际所需高度撑开信息区。
+            infoH = Math.Max(infoH, CalcAudioInfoNeed());
+            int body = infoH + listH;
             // 只改窗口高度，不动宽度：ClientSize setter 会触发 WM_NCCALCSIZE 内缩 FramePad，
             // 每次读 ClientSize.Width（已被 WM_SIZE 更新为客户区宽）再写回会让窗口宽度递减 2*FramePad。
             // 用 Height（窗口高度）避开 ClientSize.Width 读写循环。
@@ -4156,19 +4227,26 @@ namespace HoverExplorer
             ApplyLayout();
             // 手动定位信息区与列表区（避免 AutoScroll+Dock 交互导致 _folderPanel 空白）
             int w = ClientSize.Width;
-            if (_audioHeadBar != null)
-            {
-                _audioHeadBar.Location = new Point(0, 0);
-                _audioHeadBar.Size = new Size(w, HeadBarH);
-            }
             if (_audioBody != null)
             {
-                _audioBody.Location = new Point(0, HeadBarH);
+                _audioBody.Location = new Point(0, 0);
                 _audioBody.Size = new Size(w, infoH);
+            }
+            // 垂直音量条贴信息区右缘：高度只占封面列区域，不再下探到倍速行（避免被覆盖）
+            if (_audioVolBar != null && !_audioVolBar.IsDisposed)
+            {
+                int vw = Dpi.S(16);
+                int vh = AudioArtSize;
+                if (vh > infoH - AudioArtTop - Dpi.S(4)) vh = Math.Max(Dpi.S(48), infoH - AudioArtTop - Dpi.S(4));
+                _audioVolBar.Size = new Size(vw, vh);
+                _audioVolBar.Location = new Point(w - vw - Dpi.S(2), AudioArtTop);
+                _audioVolBar.Visible = infoH > 0;
+                _audioVolBar.Value = Math.Max(0.0, Math.Min(1.0, Config.PreviewVolume / 100.0));
+                _audioVolBar.Invalidate();
             }
             if (_folderPanel != null && _folderMode)
             {
-                _folderPanel.Location = new Point(0, HeadBarH + infoH);
+                _folderPanel.Location = new Point(0, infoH);
                 _folderPanel.Size = new Size(w, listH);
                 _folderPanel.Visible = true;
             }
@@ -4176,12 +4254,14 @@ namespace HoverExplorer
 
         // ===== 文件夹播放模式 =====
 
-        // 构建/刷新同目录音频清单（按名称自然排序=默认排序）；目录变了才重扫
+        // 构建/刷新同目录音频清单（按名称自然排序=默认排序）；目录变了才重扫。
+        // FilePath 在构造 SetupAudio 阶段可能尚未赋值（调用方构造后设置），回退用会话路径
         private bool EnsureFolderTracks()
         {
-            if (string.IsNullOrEmpty(FilePath)) return false;
+            string p = !string.IsNullOrEmpty(FilePath) ? FilePath : (_audio != null ? _audio.Path : null);
+            if (string.IsNullOrEmpty(p)) return false;
             string dir;
-            try { dir = Path.GetDirectoryName(FilePath); } catch { return false; }
+            try { dir = Path.GetDirectoryName(p); } catch { return false; }
             if (string.IsNullOrEmpty(dir)) return false;
             if (_folderTracks != null && string.Equals(dir, _folderDir, StringComparison.OrdinalIgnoreCase))
                 return _folderTracks.Count > 0;
@@ -4194,7 +4274,7 @@ namespace HoverExplorer
             }
             catch { }
             SortFolderTracks();
-            _folderIdx = _folderTracks.FindIndex(t => string.Equals(t, FilePath, StringComparison.OrdinalIgnoreCase));
+            _folderIdx = _folderTracks.FindIndex(t => string.Equals(t, p, StringComparison.OrdinalIgnoreCase));
             if (_folderIdx < 0) _folderIdx = 0;
             return _folderTracks.Count > 0;
         }
@@ -4241,23 +4321,54 @@ namespace HoverExplorer
                 + "  (" + _folderTracks.Count + ")";
         }
 
-        // 滚轮驱动：第一次滚动只进入文件夹播放模式并提示；之后向下=下一首、向上=上一首
+        // 滚轮 = 切换文件：向下=下一首、向上=上一首（文件夹播放清单内循环）。
+        // 音量调整只在指针悬于音量条上时走 AudioVolumeWheel。
         internal void AudioWheel(int delta)
         {
             if (_audio == null) return;
             if (!EnsureFolderTracks()) return;
-            if (!_folderMode)
-            {
-                _folderMode = true;
-                BuildFolderPanel();
-                SetAudioExpanded(true);   // 进入文件夹模式：信息区默认显示（横条按钮可折叠）
-
-                SetFolderListVisible(false);   // 列表初始折叠，仅显示 head（含 ☰ 与循环模式）
-                ShowFolderTip(I18n.T("folder_play_enter"));
-                return;
-            }
+            EnterFolderMode();
             int n = _folderTracks.Count;
+            if (n <= 0) return;
             PlayFolderTrack((_folderIdx + (delta < 0 ? 1 : -1) + n) % n);
+        }
+
+        // 音量条上滚轮：每格 ±4%，实时改会话音量并记忆（Config.PreviewVolume），音量条同步
+        internal void AudioVolumeWheel(int delta)
+        {
+            int v = (int)Config.PreviewVolume + (delta > 0 ? 4 : -4);
+            v = Math.Max(0, Math.Min(100, v));
+            SetAudioVolume(v);
+        }
+
+        // 指针是否悬在垂直音量条上（滚轮分流：音量条=调音量，其余=切歌）
+        internal bool PointInVolBar(int sx, int sy)
+        {
+            return _audioVolBar != null && !_audioVolBar.IsDisposed && _audioVolBar.Visible
+                && _audioVolBar.RectangleToScreen(_audioVolBar.ClientRectangle).Contains(sx, sy);
+        }
+
+        // 应用/记忆音量（0-100）：写会话 + 同步垂直音量条滑块位置
+        private void SetAudioVolume(int percent)
+        {
+            Config.PreviewVolume = percent;
+            if (_audio != null) { try { _audio.Volume = percent / 100.0; } catch { } }
+            if (_audioVolBar != null && !_audioVolBar.IsDisposed)
+            {
+                _audioVolBar.Value = Math.Max(0.0, Math.Min(1.0, percent / 100.0));
+                _audioVolBar.Invalidate();
+            }
+        }
+
+        // 进入文件夹播放模式：预览打开时默认进入（原为首次滚轮触发）
+        private void EnterFolderMode()
+        {
+            if (_folderMode) return;
+            if (!EnsureFolderTracks()) return;
+            _folderMode = true;
+            BuildFolderPanel();
+            // 信息区常驻展开，右侧音量条随之可见（原"详细信息"折叠头已移除）
+            SetFolderListVisible(false);  // 列表初始折叠，仅显示 head（含 ☰ 与循环模式）
         }
 
         // 切歌：会话 Reload 原路复用（MCI/MediaSession 各自重开），波形按新路径自动重解码
@@ -4381,6 +4492,8 @@ namespace HoverExplorer
                 c.MouseMove += AudioBarMove;
                 c.MouseUp += AudioBarUp;
             }
+            // 原生滚动条按信息区底色套深/浅主题：深色音频窗不再突兀地挂浅色滚动条
+            Win11.ApplyScrollTheme(_folderList, APvBg.GetBrightness() < 0.5);
             RefreshFolderItems();
         }
 
@@ -4476,10 +4589,13 @@ namespace HoverExplorer
                     nameH = Math.Max(Dpi.S(20), (int)Math.Ceiling(_audioNameLbl.Font.GetHeight(g)) * lines + Dpi.S(2));
                 }
             }
-            // V4：上半区（封面 + 标题/时间/chip） + 下半区倍速独立行
+            // V4：上半区（封面 + 标题/时间/chip） + 下半区倍速独立行。
+            // 倍速行显隐不用 .Visible 判断：窗体尚未 Show 的构造阶段 Visible 沿父链返回 false，
+            // 会把倍速行高度算成 0 → 首次打开时文件夹列表头盖住倍速条（展开再折叠才恢复）
             int upper = AudioNameY + nameH + Dpi.S(2) + Dpi.S(18) + Dpi.S(2) + Dpi.S(20) + Dpi.S(4);
             int coverNeed = AudioArtTop + AudioArtSize + Dpi.S(6);
-            int rulerH = _audioRuler != null && _audioRuler.Visible ? _audioRuler.Height + Dpi.S(4) : 0;
+            bool rulerOn = _audioExpanded && Config.AudioSpeedToggle;
+            int rulerH = _audioRuler != null && rulerOn ? _audioRuler.Height + Dpi.S(4) : 0;
             int total = Math.Max(upper, coverNeed) + rulerH + Dpi.S(4);
             return Math.Max(AudioInfoH, total);
         }
@@ -4672,7 +4788,6 @@ namespace HoverExplorer
         }
 
         // 操作栏按下：右下/边缘命中时先走尺寸调整；否则记录起点，等待判定点击还是拖动
-        private bool _audioDownInHeadBar; // 按下起点在信息区横条：原地点击=展开/折叠
         private bool _audioDownInInfo;   // 按下起点在信息区：原地点击不操作（拖动由 Move 处理）
         private bool _audioDownInHead;   // 按下起点在文件夹 head 行：原地点击=展开/折叠列表
 
@@ -4688,7 +4803,6 @@ namespace HoverExplorer
                 NativeMethods.SendMessage(Handle, 0xA1, hit, 0);
                 return;
             }
-            _audioDownInHeadBar = ReferenceEquals(sender, _audioHeadBar);
             _audioDownInInfo = ReferenceEquals(sender, _audioBody) || ReferenceEquals(sender, _audioNameLbl)
                 || ReferenceEquals(sender, _audioTimeLbl) || ReferenceEquals(sender, _audioMetaLbl);
             _audioDownInHead = ReferenceEquals(sender, _folderHead) || ReferenceEquals(sender, _folderHeadLbl)
@@ -4730,11 +4844,6 @@ namespace HoverExplorer
             _audioBarDown = false;
             ((Control)sender).Capture = false;
             if (_audioBarMoved || _audio == null) return;
-            if (_audioDownInHeadBar)
-            {
-                SetAudioExpanded(!_audioExpanded);
-                return;
-            }
             if (_audioDownInInfo) return;   // 信息区原地点击不操作（拖动由 AudioBarMove 处理）
             if (_audioDownInHead)
             {
@@ -5561,9 +5670,35 @@ namespace HoverExplorer
 
         private void HandleWheel(int delta)
         {
-            // 视频：走视频导航（按可预览类型切文件，含视频/音频）；图片保持原地换图
+            // 视频：走视频导航（同类型文件之间切换）；图片保持原地换图（同为图片类）
             if (_mediaKind == "video" && OnNavFile != null) { OnNavFile(delta > 0 ? -1 : 1); return; }
             SwitchFile(delta > 0 ? -1 : 1);
+        }
+
+        // 文本预览滚轮：文本框在滚动方向还有余量时交还它自己滚（返回 false）；
+        // 已滚到顶/底（或内容无需滚动）才切换同类型文件，与视频/图片的滚轮切换语义一致
+        internal bool TextWheel(int delta)
+        {
+            if (OnNavFile == null) return false;
+            if (!TextAtScrollEdge(_content as TextBoxBase, delta > 0)) return false;
+            OnNavFile(delta > 0 ? -1 : 1);
+            return true;
+        }
+
+        // up=true 判断是否已到顶（首行可见），up=false 判断是否已到底（末行可见）
+        private static bool TextAtScrollEdge(TextBoxBase tb, bool up)
+        {
+            if (tb == null || tb.IsDisposed) return false;
+            try
+            {
+                if (string.IsNullOrEmpty(tb.Text)) return true;
+                int lines = Math.Max(1, tb.Lines.Length);
+                int y = up ? 1 : Math.Max(1, tb.ClientSize.Height - 2);
+                int idx = tb.GetCharIndexFromPosition(new Point(2, y));
+                int line = tb.GetLineFromCharIndex(idx);
+                return up ? line <= 0 : line >= lines - 1;
+            }
+            catch { return false; }
         }
 
         private void ZoomBy(int delta)
@@ -5807,7 +5942,7 @@ namespace HoverExplorer
                 string dir = Directory.Exists(p) ? p
                     : (File.Exists(p) ? System.IO.Path.GetDirectoryName(p) : null);
                 if (string.IsNullOrEmpty(dir)) return;
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(dir) { UseShellExecute = true });
+                Program.OpenFolderExternal(dir);
             }
             catch { }
         }
@@ -5889,7 +6024,9 @@ namespace HoverExplorer
         {
             if (string.IsNullOrEmpty(FilePath)) return;            string dir0 = Path.GetDirectoryName(FilePath);
             if (string.IsNullOrEmpty(dir0)) return;
-            var imgs = GetSortedFiles(dir0, f => Config.ImgExts.Contains(Path.GetExtension(f)) || Config.IcoExts.Contains(Path.GetExtension(f)));
+            // 只在同类型文件之间切换：字体等非图片文件也会渲染成图片预览（PictureBox），
+            // 若仍按图片扩展名取清单，字体会切到目录里的图片
+            var imgs = GetSortedFiles(dir0, PreviewProvider.SameKindFilter(FilePath));
             if (imgs.Count == 0) return;
             int idx = imgs.FindIndex(f => string.Equals(f, FilePath, StringComparison.OrdinalIgnoreCase));
             if (idx < 0) idx = 0;
@@ -6583,19 +6720,22 @@ namespace HoverExplorer
                 int x = (short)((m.LParam.ToInt64() >> 0) & 0xFFFF);
                 int y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
                 int delta0 = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
-                // 音频预览：普通滚轮 = 文件夹播放模式（首次滚动进入并提示，继续滚动切歌）
+                // 音频预览：普通滚轮 = 切换上一首/下一首；指针悬在音量条上 = 调音量
                 if (_form._mediaKind == "audio" && !ctrl0)
                 {
                     if (!_form.Bounds.Contains(x, y)) return false;
                     // 列表展开时，指针在列表区内滚轮=滚动列表（交给 ListBox 默认处理）
                     if (_form.PointInFolderList(x, y)) return false;
+                    if (_form.PointInVolBar(x, y)) { _form.AudioVolumeWheel(delta0); return true; }
                     _form.AudioWheel(delta0);
                     return true;
                 }
                 bool isPic = _form._content is PictureBox;
+                // 文本预览：普通滚轮先交给文本框滚动，滚到顶/底再由 TextWheel 切换同类型文件
+                bool isText = _form._mediaKind == "text" && _form._content is TextBoxBase;
                 // 媒体面板/文本预览只在 Ctrl+滚轮（缩放窗口）时拦截，普通滚轮交还给控件；
                 // 视频预览例外：普通滚轮按"音量条/画面/画面外"分流（音量、缩放画面、切换文件）
-                if (!isPic && _form._mediaKind != "video"
+                if (!isPic && _form._mediaKind != "video" && !isText
                     && !(ctrl0 && (_form._content is Panel || _form._mediaKind == "text"))) return false;
                 if (!_form.Bounds.Contains(x, y)) return false;
                 // 幻灯片间隔输入框悬停：滚轮交给输入框 ±100ms 调值，不取用
@@ -6605,6 +6745,9 @@ namespace HoverExplorer
                 int delta = delta0;
                 bool ctrl = (Control.ModifierKeys & Keys.Control) == Keys.Control;
                 if (ctrl) { _form.ZoomBy(delta); return true; }
+                // 文本预览：内容未到边界时返回 false，滚轮继续滚文本
+                if (_form._mediaKind == "text")
+                    return _form.TextWheel(delta);
                 // 视频预览：音量条上=调音量；画面上=缩放画面（放大后可拖动平移）；画面外=切换文件
                 if (_form._mediaKind == "video")
                     return _form.VideoWheel(new Point(x, y), delta);
@@ -8056,6 +8199,7 @@ namespace HoverExplorer
         private FlowLayoutPanel _sortFlow;
         private Label _iconPreviewBtn;    // 表头"图标预览"切换按钮（每文件夹独立记忆）
         private Label _tileNamesBtn;      // 图标模式下显示/隐藏瓦片名称按钮（紧挨图标预览按钮右侧）
+        private Label _tileDensityBtn;   // 图标模式下循环密度档位按钮（紧挨 Aa 按钮右侧）
         private bool _iconPreview;        // 当前文件夹是否处于图标预览模式
         private int _tileCols, _tileW, _tileH, _tileGap;
         private SlimScrollPanel _listPanel;
@@ -8968,16 +9112,23 @@ namespace HoverExplorer
             LayoutFilterBtns();
         }
 
-        // 图标模式网格几何：缩略图与资源管理器大图标相当，间距与行高比资源管理器更紧凑
+        // 图标模式网格几何：密度档位决定列数与格子尺寸，缩略图在格子内等比完整显示（不裁切）
         private void _fnCalcTileGeom(bool withScrollBar)
         {
             int availW = Math.Max(Dpi.S(80), _panelW - ListPadLr * 2 - (withScrollBar ? SlimBarW : 0));
             _tileGap = Dpi.S(2);
-            int minTileW = Dpi.S(84);
+            // 0=宽松 1=标准 2=紧凑 3=极密；档位越高最小格宽越小 → 列数越多
+            int[] minWs = { 128, 104, 84, 64 };
+            int[] capHs = { 136, 112, 96, 72 };
+            int d = Math.Max(0, Math.Min(3, Config.IconDensity));
+            int minTileW = Dpi.S(minWs[d]);
             _tileCols = Math.Max(1, (availW + _tileGap) / (minTileW + _tileGap));
-            _tileW = Math.Max(Dpi.S(64), (availW - (_tileCols - 1) * _tileGap) / _tileCols);
-            // 固定瓦片高度：图标区约 56px（≈资源管理器大图标），两行文件名，不再额外占一行大小
-            _tileH = Dpi.S(92);
+            _tileW = Math.Max(Dpi.S(48), (availW - (_tileCols - 1) * _tileGap) / _tileCols);
+            // 格子高度跟随宽度（各档有上限）；Aa 隐藏名称时再矮一截，切换即改变实际密度
+            int baseH = Math.Max(Dpi.S(48), Math.Min(_tileW, Dpi.S(capHs[d])));
+            _tileH = Config.IconPreviewShowNames
+                ? baseH
+                : Math.Max(Dpi.S(48), baseH - Dpi.S(16));
         }
 
         private void _fnLayoutTiles()
@@ -9009,6 +9160,25 @@ namespace HoverExplorer
         private void ToggleIconNames()
         {
             Config.IconPreviewShowNames = !Config.IconPreviewShowNames;
+            Config.Save();
+            RefreshPanel();
+        }
+
+        internal static string IconDensityKey(int d)
+        {
+            switch (Math.Max(0, Math.Min(3, d)))
+            {
+                case 0: return "density_loose";
+                case 1: return "density_normal";
+                case 2: return "density_compact";
+                default: return "density_ultra";
+            }
+        }
+
+        // 图标密度档位循环（全局记忆）：只改列数/格子尺寸，缩略图始终完整显示
+        private void CycleIconDensity()
+        {
+            Config.IconDensity = (Math.Max(0, Math.Min(3, Config.IconDensity)) + 1) % 4;
             Config.Save();
             RefreshPanel();
         }
@@ -9045,6 +9215,8 @@ namespace HoverExplorer
             if (entries.Length > Config.MaxItems)
                 entries = entries.Take(Config.MaxItems).ToArray();
             Program.DebugLog("[panel] ShowPanel level=" + _level + " lang=" + I18n.Lang + " path=" + path + " entries=" + entries.Length);
+            // 文件对话框打开期间，所有 HE 文件列表（桌面/资源管理器悬停、收藏子列表、级联、卡片）都关联到对话框
+            DialogHwnd = DialogSupport.ResolveTargetDialog(DialogHwnd);
             _path = path;
             _iconPreview = Config.GetIconPreview(path);
             LoadFilterForPath();   // 同路径刷新/下次展开都沿用记忆的选中与反选
@@ -9216,6 +9388,24 @@ namespace HoverExplorer
                 Tips.Set(_tileNamesBtn, I18n.T("tip_icon_names"));
                 _sortHeaderBtns.Add(_tileNamesBtn);
                 sortFlow.Controls.Add(_tileNamesBtn);
+                // 图标密度档位：紧挨 Aa 按钮，仅在图标模式显示；⊞ 后的数字即当前档位，点击循环
+                _tileDensityBtn = new BorderLabel
+                {
+                    Text = "⊞" + (Math.Max(0, Math.Min(3, Config.IconDensity)) + 1),
+                    Font = Config.ListHeaderFont(),
+                    Padding = new Padding(4, 1, 4, 1),
+                    AutoSize = true,
+                    BackColor = Config.ListBg,
+                    BorderColor = Config.ListBd,
+                    ForeColor = Config.ListFg,
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 0, 2, 0),
+                    Visible = _iconPreview,
+                };
+                _tileDensityBtn.Click += (s, e) => CycleIconDensity();
+                Tips.Set(_tileDensityBtn, I18n.T("tip_icon_density", I18n.T(IconDensityKey(Config.IconDensity))));
+                _sortHeaderBtns.Add(_tileDensityBtn);
+                sortFlow.Controls.Add(_tileDensityBtn);
                 // 复制路径并入文件夹名称点击（见 _titleLbl）；排序栏只留排序与筛选
                 // 手动刷新 ↻ 已移到右上角固定按钮左侧（见下方 _refreshBtn 创建处）
 
@@ -9223,7 +9413,8 @@ namespace HoverExplorer
                 // 表头横向空间有限（排序按钮已占满），正文用"填入"，完整说明放 tooltip
                 _fillDlgBtn = new BgLabel
                 {
-                    Text = I18n.T("dlg_scene_title"),   // 文件对话框场景醒目标题：点击填入
+                    // 紧凑“填入”按钮（原先放完整长标题在窄排序栏里会被挤到最右端裁掉）
+                    Text = I18n.T("dlg_fill"),
                     Font = new Font(Config.ListHeaderFont(), FontStyle.Bold),
                     AutoSize = true,
                     BackColor = Config.ListBg,
@@ -9234,13 +9425,7 @@ namespace HoverExplorer
                     TextAlign = ContentAlignment.MiddleCenter,
                     Visible = DialogHwnd != IntPtr.Zero,
                 };
-                _fillDlgBtn.Click += (s, e) =>
-                {
-                    if (!DialogSupport.IsDialogAlive(DialogHwnd)) { ShowToast(I18n.T("dlg_gone")); return; }
-                    var files = SelRows().Where(r => !r.IsDir).Select(r => r.Full).ToList();
-                    if (files.Count == 0) { ShowToast(I18n.T("dlg_fill_none")); return; }
-                    if (DialogSupport.FillFileNames(DialogHwnd, files)) ShowToast(I18n.T("dlg_fill_ok"));
-                };
+                _fillDlgBtn.Click += (s, e) => _fnFillToDialog();
                 Tips.Set(_fillDlgBtn, I18n.T("dlg_fill_tip"));
                 sortFlow.Controls.Add(_fillDlgBtn);
 
@@ -9528,10 +9713,11 @@ namespace HoverExplorer
                     Size = new Size(0, nameRowH - Dpi.S(4)),
                     Visible = false,
                 };
+                Font titleFont = Config.ListTitleFont();
                 _titleLbl = new SmoothLabel
                 {
                     Text = ShowName(path) + (string.IsNullOrEmpty(TitleSuffix) ? "" : " · " + TitleSuffix),
-                    Font = Config.ListTitleFont(),
+                    Font = DialogSupport.IsInDialogScene() ? TextPaint.Underline(titleFont) : titleFont,
                     ForeColor = Config.ListFg,
                     BackColor = Config.ListBg,   // 移除标题背景条：与名称行底色一致
                     AutoEllipsis = true,
@@ -9542,8 +9728,7 @@ namespace HoverExplorer
                     Size = new Size(Math.Max(Dpi.S(40), editX - headBtnsW - countW), nameRowH - Dpi.S(4)),
                 };
                 var titleDown = new Point(int.MinValue, int.MinValue);
-                bool titleDbl = false;   // 手动双击已触发：随后的抬起不再走单击复制路径
-                bool titleDragging = false;   // 按住标题拖动过面板：抬起时不再复制路径
+                bool titleDragging = false;   // 按住标题拖动面板：抬起时不触发打开
                 MiddleHoldBinding.Attach(_titleLbl,
                     () => Config.MidClickListTitleAction, () => Config.MidHoldListTitleAction,
                     () => _path, () => BeginTitleRename);
@@ -9551,15 +9736,8 @@ namespace HoverExplorer
                 {
                     titleDown = e.Location;
                     titleDragging = false;
-                    // 双击标题 = 打开文件夹（手动判定：e.Clicks 受单击复制等时序影响不可靠）
-                    if (e.Button == MouseButtons.Left && _fnHeaderDoubleClick())
-                    {
-                        titleDbl = true;
-                        if (_titleCopyTimer != null) { _titleCopyTimer.Stop(); _titleCopyTimer.Dispose(); _titleCopyTimer = null; }
-                        _fnOpenInExplorer();
-                    }
                 };
-                // 按住文件名拖动列表（超过 3px 才算拖动，避免吞掉单击复制路径）
+                // 按住文件名拖动列表（超过 3px 才算拖动）
                 _titleLbl.MouseMove += (s, e) =>
                 {
                     if (e.Button != MouseButtons.Left || titleDragging || titleDown.X == int.MinValue) return;
@@ -9570,29 +9748,25 @@ namespace HoverExplorer
                     NativeMethods.SendMessage(Handle, 0xA1, 0x2, 0);   // WM_NCLBUTTONDOWN / HTCAPTION
                     if (Location != before && !_pinned && Environment.TickCount - _lastUnpinTick > 1200) TogglePinPopup();
                 };
-                // 点击粗体文件夹名 = 复制路径（拖动面板后不误触发）；重命名走左侧 ✎ 按钮
+                // 点击粗体文件夹名 = 打开当前文件夹（拖动面板后不误触发）；重命名走左侧 ✎ 按钮
                 _titleLbl.MouseUp += (s, e) =>
                 {
                     if (e.Button != MouseButtons.Left) return;
                     if (titleDragging) { titleDragging = false; titleDown = new Point(int.MinValue, int.MinValue); return; }
-                    if (titleDbl) { titleDbl = false; return; }   // 双击的第二次抬起：不再复制路径
                     if (e.Clicks >= 2) return;
                     if (Math.Abs(e.Location.X - titleDown.X) > 3 || Math.Abs(e.Location.Y - titleDown.Y) > 3) return;
-                    // 延迟复制路径：可能是双击的第一次抬起，等 DoubleClickTime 确认非双击后再复制
-                    if (_titleCopyTimer != null) { _titleCopyTimer.Stop(); _titleCopyTimer.Dispose(); }
-                    var pathCopy = path;
-                    _titleCopyTimer = new Timer { Interval = SystemInformation.DoubleClickTime + 50 };
-                    _titleCopyTimer.Tick += (s2, e2) =>
+                    // 对话框场景点标题 = 填入/进入当前列表文件夹（与"填入"按钮同义，不必再单独点按钮）
+                    if (DialogHwnd != IntPtr.Zero && DialogSupport.IsDialogAlive(DialogHwnd))
                     {
-                        _titleCopyTimer.Stop();
-                        _titleCopyTimer.Dispose();
-                        _titleCopyTimer = null;
-                        try { Clipboard.SetText(pathCopy); ShowToast(I18n.T("copied")); } catch { }
-                    };
-                    _titleCopyTimer.Start();
+                        _fnFillToDialog();
+                        return;
+                    }
+                    // 单击标题 = 用外部文件管理器/资源管理器打开当前文件夹（不再复制路径）
+                    _fnOpenInExplorer();
                 };
-                // 标题提示：完整路径 + 点击复制说明（统一走 Tips，受开关控制）
-                Tips.Set(_titleLbl, path + "\n" + I18n.T("copy_path"));
+                // 标题提示：对话框场景提示点击填入/进入目录，否则完整路径 + 点击打开说明（统一走 Tips，受开关控制）
+                bool titleInDlg = DialogHwnd != IntPtr.Zero && DialogSupport.IsDialogAlive(DialogHwnd);
+                Tips.Set(_titleLbl, titleInDlg ? I18n.T("dlg_fill_tip") : path + "\n" + I18n.T("tip_open_folder_click"));
                 // ✎ 重命名按钮移到最左，与列表行操作按钮顺序（重命名 → 复制 → 固定为桌面卡片）一致
                 _editBtn = new BgLabel
                 {
@@ -9996,7 +10170,7 @@ namespace HoverExplorer
                     BackColor = Config.BG,
                     ForeColor = Config.FG,
                     TileMode = _iconPreview,
-                    TileThumbPx = Dpi.S(72),
+                    TileThumbPx = _iconPreview ? Math.Max(Dpi.S(72), Math.Max(_tileW, _tileH)) : Dpi.S(72),
                     OriginalLeft = tileX,
                     OriginalTop = tileY,
                     OriginalTopSet = true,
@@ -11124,6 +11298,8 @@ namespace HoverExplorer
                 if (!c.IsDisposed) c.Visible = !hasSel;
             if (_tileNamesBtn != null && !_tileNamesBtn.IsDisposed)
                 _tileNamesBtn.Visible = !hasSel && _iconPreview;
+            if (_tileDensityBtn != null && !_tileDensityBtn.IsDisposed)
+                _tileDensityBtn.Visible = !hasSel && _iconPreview;
             if (_delTopBtn != null && !_delTopBtn.IsDisposed) _delTopBtn.Visible = hasSel;
             if (_selAllTopBtn != null && !_selAllTopBtn.IsDisposed) _selAllTopBtn.Visible = hasSel && n < _rows.Count;
             if (_cancelSelTopBtn != null && !_cancelSelTopBtn.IsDisposed) _cancelSelTopBtn.Visible = hasSel;
@@ -11131,6 +11307,7 @@ namespace HoverExplorer
             if (_slideTopBtn != null && !_slideTopBtn.IsDisposed) _slideTopBtn.Visible = _fnCanSlideFromSelection();
             if (_batchTopBtn != null && !_batchTopBtn.IsDisposed) _batchTopBtn.Visible = n >= 2;
             if (_rangeTopBtn != null && !_rangeTopBtn.IsDisposed) _rangeTopBtn.Visible = HasSelectionGap();
+            if (_fillDlgBtn != null && !_fillDlgBtn.IsDisposed) _fillDlgBtn.Visible = _fnShowFillBtn();
         }
 
         // 仅当恰好选中一张存在的图片文件时，允许"设为列表背景"
@@ -11318,7 +11495,7 @@ namespace HoverExplorer
                 _previewForm = orphan;
                 _previewPath = row.Full;
                 orphan.OnFileSwitched = p => HighlightPath(p);
-                if (orphan.MediaKind == "video") orphan.OnNavFile = d => NavigatePreviewOf(orphan, d);
+                if (orphan.MediaKind == "video" || orphan.MediaKind == "text") orphan.OnNavFile = d => NavigatePreviewOf(orphan, d);
                 Program.DebugLog("[panel-preview] adopt orphan level=" + _level + " " + row.Full);
                 return;
             }
@@ -11461,10 +11638,10 @@ namespace HoverExplorer
                         nf.FilePath = full;
                         ApplyHeader(nf, full);
                         nf.OnFileSwitched = p => HighlightPath(p);
-                        if (nf.MediaKind == "video")
+                        if (nf.MediaKind == "video" || nf.MediaKind == "text")
                         {
                             nf.OnNavFile = d => NavigatePreviewOf(nf, d);   // 以事件来源窗为锚
-                            nf.SetupVideoNavButtons();
+                            if (nf.MediaKind == "video") nf.SetupVideoNavButtons();
                         }
 
                         nf.Show();
@@ -11531,10 +11708,10 @@ namespace HoverExplorer
                         nf.Bounds = keep;
                         nf.FilePath = next;
                         ApplyHeader(nf, next);
-                        if (nf.MediaKind == "video")
+                        if (nf.MediaKind == "video" || nf.MediaKind == "text")
                         {
                             nf.OnNavFile = d => NavigatePreviewOf(nf, d);   // 以事件来源窗为锚
-                            nf.SetupVideoNavButtons();
+                            if (nf.MediaKind == "video") nf.SetupVideoNavButtons();
                         }
                         nf.Show();
                         if (Config.PanelTopMost)
@@ -11882,7 +12059,7 @@ namespace HoverExplorer
             string cur = pf.FilePath;
             string dir0 = Path.GetDirectoryName(cur);
             if (string.IsNullOrEmpty(dir0)) return false;
-            var files = PreviewForm.GetSortedFiles(dir0, f => PreviewProvider.CanPreview(f));
+            var files = PreviewForm.GetSortedFiles(dir0, PreviewProvider.SameKindFilter(cur));
             if (files.Count < 2) return false;
             int idx = files.FindIndex(f => string.Equals(f, cur, StringComparison.OrdinalIgnoreCase));
             if (idx < 0) idx = 0;
@@ -11920,7 +12097,7 @@ namespace HoverExplorer
             _previewPath = pf != null && !pf.IsDisposed ? pf.FilePath : null;
             if (pf == null || pf.IsDisposed) return;
             pf.OnFileSwitched = p => HighlightPath(p);
-            if (pf.MediaKind == "video") pf.OnNavFile = d => NavigatePreviewOf(pf, d);
+            if (pf.MediaKind == "video" || pf.MediaKind == "text") pf.OnNavFile = d => NavigatePreviewOf(pf, d);
         }
 
         // 把预览窗从所属面板/独立注册表上摘下来（不关闭窗体）：定位按钮打开新列表前保住预览窗
@@ -12066,7 +12243,7 @@ namespace HoverExplorer
             string cur = pf.FilePath;
             string dir0 = Path.GetDirectoryName(cur);
             if (string.IsNullOrEmpty(dir0)) return;
-            var files = PreviewForm.GetSortedFiles(dir0, f => PreviewProvider.CanPreview(f));
+            var files = PreviewForm.GetSortedFiles(dir0, PreviewProvider.SameKindFilter(cur));
             if (files.Count < 2) return;
             int idx = files.FindIndex(f => string.Equals(f, cur, StringComparison.OrdinalIgnoreCase));
             if (idx < 0) idx = 0;
@@ -12249,11 +12426,10 @@ namespace HoverExplorer
                         PositionExtPreview(mouse);
                         _extPreviewForm.FilePath = full;
                         ApplyHeader(_extPreviewForm, full);
-                        if (_extPreviewForm.MediaKind == "video")
-                        {
+                        if (_extPreviewForm.MediaKind == "video" || _extPreviewForm.MediaKind == "text")
                             _extPreviewForm.OnNavFile = d => NavigateExtPreview(d);
+                        if (_extPreviewForm.MediaKind == "video")
                             _extPreviewForm.SetupVideoNavButtons();
-                        }
 
                         _extPreviewForm.Show();
                         // 文件预览激活：高亮只画启用的触发带，与命中判定同源
@@ -12581,33 +12757,40 @@ namespace HoverExplorer
             ActivateRow(row);
         }
 
-        // 打开行：文件对话框场景下，文件夹行进目录（继续浏览），文件行选入对话框（不再 Process.Start 打开文件）
+        // 打开行：文件对话框打开期间，文件夹行让对话框进入该目录（HE 面板同步跟进），文件行填入文件名框而不打开文件
         private void ActivateRow(RowLabel row)
         {
             if (row == null) return;
-            if (DialogHwnd != IntPtr.Zero)
+            // 点击时再动态解析一次：覆盖面板打开后才弹出对话框、或收藏子列表初始未带 DialogHwnd 的情况
+            IntPtr dlg = DialogSupport.ResolveTargetDialog(DialogHwnd);
+            DialogHwnd = dlg;
+            if (dlg != IntPtr.Zero)
             {
-                if (!DialogSupport.IsDialogAlive(DialogHwnd)) DialogHwnd = IntPtr.Zero;
-                else if (row.IsDir && DialogSupport.Navigate(DialogHwnd, row.Full))
+                LinkEntry.Diag("[dlg-act] row level=" + _level + " isDir=" + row.IsDir + " path=" + row.Full + " dlg=0x" + dlg.ToString("X"));
+                if (DialogSupport.IsFolderDialog(dlg))
                 {
-                    // 延后重建：当前还在行控件的鼠标/键盘事件里，直接 ShowPanel 会销毁正在派发的控件
-                    string dir = row.Full;
-                    Program.DebugLog("[dialog] nav-from-panel " + dir);
-                    BeginInvoke((MethodInvoker)delegate
-                    {
-                        if (!IsDisposed) ShowPanel(dir, Location.X, Location.Y);
-                    });
+                    // 「选择文件夹」对话框：点文件夹选中该目录；点文件选中其所在目录（绝不启动文件/打开 Explorer）
+                    string targetDir = row.IsDir ? row.Full : Path.GetDirectoryName(row.Full);
+                    bool okF = !string.IsNullOrEmpty(targetDir) && DialogSupport.SelectFolderInDialog(dlg, targetDir, false);
+                    if (okF) ShowToast(I18n.T("dlg_fill_ok"));
+                    else ShowToast(I18n.T("dlg_fill_fail"));
                     return;
                 }
-                else if (!row.IsDir)
+                if (row.IsDir)
                 {
-                    // 选入对话框的文件名框（不提交），用户仍可多选后点对话框的"打开/保存"
-                    if (DialogSupport.SelectInDialog(DialogHwnd, row.Full, false))
-                    {
-                        Program.DebugLog("[dialog] select-file " + row.Full);
-                        ShowToast(I18n.T("dlg_fill_ok"));
-                        return;
-                    }
+                    // 对话框场景点文件夹：直接让对话框进入该目录，不在 HE 列表里展开该文件夹
+                    bool okNav = DialogSupport.Navigate(dlg, row.Full);
+                    LinkEntry.Diag("[dlg-act] dir-nav ok=" + okNav + " level=" + _level + " path=" + row.Full);
+                    ShowToast(I18n.T(okNav ? "dlg_fill_ok" : "dlg_fill_fail"));
+                    return;   // 对话框场景导航失败也不回退 Process.Start 打开资源管理器
+                }
+                else
+                {
+                    // 先让对话框进入文件所在目录，再填纯文件名（不提交），用户确认后点"打开/保存"
+                    bool okSel = DialogSupport.SelectInDialog(dlg, row.Full, false);
+                    LinkEntry.Diag("[dlg-act] file-sel ok=" + okSel + " path=" + row.Full);
+                    ShowToast(I18n.T(okSel ? "dlg_fill_ok" : "dlg_fill_fail"));
+                    return;   // 对话框场景写入失败也不启动文件
                 }
             }
             OpenPath(row.Full);
@@ -12839,6 +13022,87 @@ namespace HoverExplorer
                     _fnSyncListScroll();
                 });
             }
+        }
+
+        // 对话框打开/关闭瞬间由 Program 主动调用：同步标题下划线与填入态，只换字体不重建行
+        internal void ApplyDialogScene()
+        {
+            IntPtr dlg = DialogSupport.ResolveActiveDialog();
+            DialogHwnd = dlg;
+            bool inDlg = dlg != IntPtr.Zero;
+            if (_titleLbl != null && !_titleLbl.IsDisposed)
+            {
+                Font tf = Config.ListTitleFont();
+                _titleLbl.Font = inDlg ? TextPaint.Underline(tf) : tf;
+                if (!string.IsNullOrEmpty(_path))
+                    Tips.Set(_titleLbl, inDlg ? I18n.T("dlg_fill_tip") : _path + "\n" + I18n.T("copy_path"));
+            }
+            if (_fillDlgBtn != null && !_fillDlgBtn.IsDisposed) _fillDlgBtn.Visible = _fnShowFillBtn();
+        }
+
+        // 「填入」按钮显隐：仅文件（打开）对话框且列表中有选中文件时显示。
+        // 「另存为」不需要它——直接点文件夹行/分组即导航或进目录；无选中文件时按钮无从填起。
+        private bool _fnShowFillBtn()
+        {
+            if (_fillDlgBtn == null || _fillDlgBtn.IsDisposed) return false;
+            IntPtr dlg = DialogHwnd != IntPtr.Zero && DialogSupport.IsDialogAlive(DialogHwnd)
+                ? DialogHwnd : DialogSupport.ResolveActiveDialog();
+            if (dlg == IntPtr.Zero) return false;
+            DialogHwnd = dlg;
+            if (DialogSupport.IsSaveAs(dlg)) return false;
+            return SelRows().Count > 0;
+        }
+
+        // 填入/进入目标对话框：由"填入"按钮与对话框场景下的标题点击共用
+        // （点带下划线的列表标题即可直接填入，不必再单独点"填入"按钮）
+        private void _fnFillToDialog()
+        {
+            DialogHwnd = DialogSupport.ResolveTargetDialog(DialogHwnd);
+            var sel = SelRows();
+            LinkEntry.Diag("[dlg-fill] panel level=" + _level + " dlg=0x" + DialogHwnd.ToString("X")
+                + " sel=" + sel.Count + " cursor=" + Cursor.Position);
+            if (DialogHwnd == IntPtr.Zero) { ShowToast(I18n.T("dlg_gone")); return; }
+
+            // 「选择文件夹」对话框：选中/悬停文件夹优先，其次文件所在目录
+            if (DialogSupport.IsFolderDialog(DialogHwnd))
+            {
+                var dirRow = sel.FirstOrDefault(r => r.IsDir) ?? ((_hlRow != null && _hlRow.IsDir) ? _hlRow : null);
+                string pickDir = dirRow != null ? dirRow.Full : (sel.Count > 0 ? Path.GetDirectoryName(sel[0].Full) : null);
+                bool okDir = !string.IsNullOrEmpty(pickDir) && DialogSupport.SelectFolderInDialog(DialogHwnd, pickDir, false);
+                ShowToast(I18n.T(okDir ? "dlg_fill_ok" : "dlg_fill_none"));
+                return;
+            }
+
+            // 「另存为」对话框：填入 = 进入目标文件夹，不先塞文件名（避免误选中/覆盖已有文件）。
+            // 选中/悬停文件夹则进入该文件夹；没有选中文件夹则导航到当前列表所在文件夹 _path。
+            if (DialogSupport.IsSaveAs(DialogHwnd))
+            {
+                var dRow = sel.FirstOrDefault(r => r.IsDir) ?? ((_hlRow != null && _hlRow.IsDir) ? _hlRow : null);
+                string saveDir = dRow != null ? dRow.Full : _path;
+                if (!string.IsNullOrEmpty(saveDir) && Directory.Exists(saveDir))
+                    ShowToast(I18n.T(DialogSupport.Navigate(DialogHwnd, saveDir) ? "dlg_fill_ok" : "dlg_fill_fail"));
+                else ShowToast(I18n.T("dlg_fill_none"));
+                return;
+            }
+
+            var files = sel.Where(r => !r.IsDir && File.Exists(r.Full)).Select(r => r.Full).ToList();
+            if (files.Count == 0 && sel.Count == 0 && _hlRow != null && !_hlRow.IsDir && File.Exists(_hlRow.Full))
+                files.Add(_hlRow.Full);
+            if (files.Count > 0)
+            {
+                bool okF = DialogSupport.FillFileNames(DialogHwnd, files);
+                ShowToast(I18n.T(okF ? "dlg_fill_ok" : "dlg_fill_fail"));
+                return;
+            }
+            // 选中/悬停的是文件夹：点标题/“填入”也能让对话框进入该目录，不再只提示“先选中文件”
+            string navDir = sel.Count > 0 && sel[0].IsDir ? sel[0].Full
+                : (sel.Count == 0 && _hlRow != null && _hlRow.IsDir ? _hlRow.Full : null);
+            if (!string.IsNullOrEmpty(navDir) && Directory.Exists(navDir))
+            {
+                ShowToast(I18n.T(DialogSupport.Navigate(DialogHwnd, navDir) ? "dlg_fill_ok" : "dlg_fill_fail"));
+                return;
+            }
+            ShowToast(I18n.T("dlg_fill_none"));
         }
 
         // 当前面板是否正在显示指定目录
@@ -13153,7 +13417,7 @@ namespace HoverExplorer
         {
             try
             {
-                if (Directory.Exists(full)) Process.Start(full);
+                if (Directory.Exists(full)) Program.OpenFolderExternal(full);
                 else Process.Start("explorer.exe", "/select,\"" + full + "\"");
             }
             catch (Exception ex) { Program.Log("[打开失败] " + ex.Message); }
@@ -13265,7 +13529,6 @@ namespace HoverExplorer
         // 系统双击时序被打乱、e.Clicks 经常到不了 2——自行按系统双击时间/范围判定
         private int _hdrLastDownTick;
         private Point _hdrLastDownPos;
-        private Timer _titleCopyTimer;   // 延迟复制路径：双击的第一次抬起不立即复制，等确认非双击后再复制
         private bool _fnHeaderDoubleClick()
         {
             int now = Environment.TickCount;
@@ -13283,8 +13546,7 @@ namespace HoverExplorer
         private void _fnOpenInExplorer()
         {
             if (string.IsNullOrEmpty(_path) || !Directory.Exists(_path)) return;
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(_path) { UseShellExecute = true }); }
-            catch (Exception ex) { Program.DebugLog("[panel] header-open fail " + _path + " " + ex.Message); }
+            Program.OpenFolderExternal(_path);
         }
 
         // OLE 拖拽中滚轮滚动列表：拖拽循环截走 WM_MOUSEWHEEL，OnMouseWheel 收不到，

@@ -15,6 +15,30 @@
 
 ![浏览器悬停演示](images/github_hover.gif)
 
+**文件列表视图与图片背景** —— 顶栏一键切换视图（列表 / 图标预览），可为列表设置背景图片，模糊度与遮罩浓度可调
+
+**File list views & image background** — Switch between list and icon preview views from the header; set a custom background image for the list with adjustable blur and veil
+
+![文件列表切换视图与图片背景](images/list_views_bg.gif)
+
+**批量重命名与幻灯片浏览** —— 多选后批量查找替换 / 前后缀 / 模板改名；选中图片文件夹一键幻灯片轮播，可调间隔与全屏
+
+**Batch rename & slideshow** — Find/replace, prefix/suffix or template rename for multi-selection; one-click slideshow for image folders with adjustable interval and fullscreen
+
+![批量重命名与幻灯片浏览](images/batch_rename_slideshow.gif)
+
+**文件对话框选入** —— 在打开/另存为对话框中悬停预览文件、悬停文件夹展开列表，点击即让对话框定位到目录并填入文件名
+
+**File dialog pick** — Hover files to preview and folders to expand inside Open/Save dialogs; click to navigate the dialog and fill the filename
+
+![文件对话框选入](images/file_dialog.gif)
+
+**支持 Arke、rustyfiles** —— 在 Arke 与 rustyfiles 的文件列表中悬停，同样弹出文件列表与预览窗
+
+**Arke & rustyfiles support** — Hover inside Arke and rustyfiles file lists to pop up the file list and previews just like Explorer
+
+![支持 Arke、rustyfiles](images/arke_rustyfiles.gif)
+
 **WPF 设置面板** —— 侧栏分页、7 语言与深浅主题分段切换；播放器倍速、暂停触控区、分类触发带均可配置
 
 **WPF settings panel** — Sidebar pages, 7-language and light/dark segmented switches; player speed, pause corner and categorized trigger zones are all configurable
@@ -31,6 +55,8 @@
 - **悬停门控 / Modifier-gated hover**: 开启后必须按住所选修饰键（Ctrl/Shift/Alt 或组合）悬停才触发，文件夹列表与文件预览可分别设置，重命名、多选不再被弹窗打扰 —  hover only triggers while a chosen modifier key (Ctrl/Shift/Alt or a combo) is held; folder lists and file previews can be gated separately, so renaming and multi-select stay undisturbed
 - **视频预览默认静音 / Mute video previews by default**: 悬停触发的视频先静音，点击播放条 🔊 恢复声音；音频预览不受影响 — Hover-triggered videos start muted; click 🔊 on the control bar to unmute; audio previews unaffected
 - **进度条悬停时间 / Seek-bar hover time**: 视频进度条上悬停显示圆角时间气泡，跟随指针指示该处进度 — Rounded time bubble follows the pointer above the video seek bar
+- **视频 AB 循环 / Video A-B loop**: 视频控制条新增 `AB` 按钮：点击标记 A 点、再点标记 B 点并在 A–B 间循环（进度条显示橙色 A/B 标记与区间），循环中再点或右键取消 — `AB` button on the video control bar: click to set point A, click again to set point B and loop between A–B (orange A/B markers on the seek bar); click again or right-click to cancel
+- **同类型滚轮切换 / Same-type wheel switching**: 预览窗滚动鼠标切换文件时只在同类型文件之间循环（音频、视频、图片、文本各自一队，混合类型目录不跨类跳转） — Scrolling in a preview cycles only among files of the same type (audio, video, image and text each keep their own list, so mixed folders never jump across types)
 - **格式筛选 / Format filter**: 列表底部按实际格式显示标签（文件夹显示 DIR），单击只看该格式、长按反选（隐藏该格式）；可在设置中关闭 — Bottom chips show actual formats (folders as DIR); click to filter, long-press to invert (hide that format); toggleable in settings
 - **m4v 等移动端容器 / m4v & mobile containers**: 补齐 `.m4v` `.m4b` `.3gp` `.mts` `.m2ts` `.webm` `.flv` 等扩展名，直接出画面而非只有元数据 — Adds `.m4v` `.m4b` `.3gp` `.mts` `.m2ts` `.webm` `.flv` so they preview instead of showing metadata only
 - **高规格视频兜底解码 / High-spec video fallback**: 系统解码器打不开时（ProRes / 10bit / 4:2:2 / HEVC）自动改用 ffmpeg 帧流播放 — When the system decoder fails (ProRes / 10-bit / 4:2:2 / HEVC), falls back to an ffmpeg frame-stream player
@@ -83,15 +109,18 @@
 - **预览窗配色跟随列表 / Preview matches list palette**: 预览窗底色、文字、悬停、强调与分隔线全部取自列表配色（含滚动条深浅），两个界面上同一套视觉 — Preview chrome uses the list palette (background, text, hover, accent, separators, scrollbar tone), so both surfaces share one look
 - **预览窗细节统一 / Unified preview chrome**: 文本/图片内容留白、操作栏与信息栏细分隔线、标题 13px 半粗 + 规格 11px 次要色、图片 6% 棋盘格底与右下角淡色手柄 — Content padding, hairline separators, 13px semibold title + 11px muted meta, 6% checkerboard behind images and a faint corner grip
 - **资源占用显示 / Resource usage readout**: 可选在列表标题右侧紧凑显示 `2.4% · 112M`（CPU 全核占比 + 私有工作集，与任务管理器同口径），约 1 秒刷新，默认关闭 — Optional compact `2.4% · 112M` at the right of the list title (CPU share of all cores + private working set, same as Task Manager), refreshed about once per second; off by default
-- **识别场景可扩展 / Extensible hover scenes**: 悬停检测拆成可插拔场景（桌面 / 文件对话框 / Total Commander / 资源管理器 / Perch）；桌面场景常驻，文件对话框默认开启，资源管理器与 Perch 可在设置中开关（TC 暂停开发、保留开关）；新增场景只需实现 `IHoverSource` 并注册 — Hover detection is a pluggable provider list (desktop, file dialogs, Total Commander, Explorer, Perch); desktop is always on, file dialogs are on by default, Explorer and Perch have switches in settings (TC is paused, switch kept); new scenes only implement `IHoverSource`
+- **识别场景可扩展 / Extensible hover scenes**: 悬停检测拆成可插拔场景（桌面 / 文件对话框 / Total Commander / 资源管理器 / Arke / rustyfiles / Perch）；桌面场景常驻，文件对话框默认开启，资源管理器、Arke、rustyfiles 与 Perch 可在设置中开关（TC 暂停开发、保留开关）；新增场景只需实现 `IHoverSource` 并注册 — Hover detection is a pluggable provider list (desktop, file dialogs, Total Commander, Explorer, Arke, rustyfiles, Perch); desktop is always on, file dialogs are on by default, Explorer, Arke, rustyfiles and Perch have switches in settings (TC is paused, switch kept); new scenes only implement `IHoverSource`
 - **文件对话框悬停 / File dialog hover**: 在打开/另存为对话框中悬停文件即可预览、悬停文件夹即可展开列表；UIA 只认列表项，不干扰输入框与按钮 — Hover files in Open/Save dialogs to preview, folders to expand; only list items respond
-- **文件对话框选入 / Pick into file dialog**: 对话框场景下 HE 列表/历史·收藏中单击文件或文件夹即填入对话框文件名框（不提交），历史·收藏面板带醒目提示标题；首次打开对话框即可识别 — In dialog scene, clicking files/folders in HE lists fills the dialog's filename box (not submitted); history panel shows a prominent hint, recognized from first open
+- **文件/选文件夹对话框选入与导航 / Pick & navigate in file & folder dialogs**: 只要文件对话框（打开/另存为）显示中，所有 HE 列表（任意级联层级）点文件会先让对话框进入文件所在目录再填入纯文件名（不提交；多选同目录文件同样只填文件名列表，选中/点击过程中绝不回退启动文件或 Explorer），点文件夹直接让对话框定位进入该目录并关闭更深层级联面板（另存为不会把目录写进文件名框）；收藏列表里 Ctrl/Shift 多选文件后点击顶部「📂 文件对话框场景 · 点击填入」标题即可一次填入全部选中文件（只选文件夹则进入该目录，且对话框场景点选文件不会自动收起未固定收藏列表），文件面板表头「填入」按钮支持多选文件或悬停项填入、选中文件夹则进入该目录；桌面固定卡片在对话框打开期间点击文件夹卡即导航到该文件夹、点击文件卡即进入所在目录并输入该文件名（文字卡仍粘贴文本）；同样支持「选择文件夹」对话框（经典 `SHBrowseForFolder` 树形弹窗通过跨进程 `BFFM_SETSELECTION` 选中目录，现代 `Folder:` 下拉框写入目录路径），在选文件夹对话框中点文件夹/卡片即在对话框里选中它而不打开 Explorer/文件；首次打开对话框或焦点在 HE 面板时同样能识别目标对话框 — While an Open/Save As dialog is open, all HE lists navigate the dialog to a file's folder and fill just its filename when you click a file (not submitted; multi-pick in one folder likewise fills names only), and navigate the dialog into the folder when you click a folder (HE panel follows; Save As never leaves a folder path as the filename). Folder-picker dialogs are also supported: classic tree `SHBrowseForFolder` uses cross-process `BFFM_SETSELECTION` and modern `Folder:` combo pickers get the folder path, so clicking a folder in HE or a folder desktop card selects it in the dialog instead of opening Explorer/files. Desktop cards also route clicks to the dialog (folder card navigates, file card enters its folder and fills its name), favorites multi-select fills via the accent header title, and dialog-scene rows never fall back to launching Explorer or the clicked file
 - **高 DPI 适配 / High-DPI support**: PerMonitorV2 感知，逻辑像素与物理像素换算统一，200% 缩放下字体与布局不重复放大 — PerMonitorV2 aware with unified logical/physical pixel conversion; no double-scaling at 200%
 - **文本颜色色块 / Color swatches**: 文本预览里的 `#RRGGBB`、`rgb()/rgba()` 直接在原取值旁内联渲染色块（不再是顶部独立色块条） — Hex and rgb()/rgba() values in text previews render a swatch inline right next to the original token (no separate strip at the top)
 - **列表预览触发带 / Right-side trigger band**: 文件列表右侧固定一条可调宽度的预览触发带，带左侧有与「名称靠右」分栏线同款的 1px 分隔线；拖动分隔线调整宽度，触发带失效时整行触发；名称靠左时行内操作按钮排在分隔线左侧 — Each list row has a fixed preview-trigger band on the right with a draggable 1px divider matching the swap-layout splitter; drag it to resize (0 = whole row), and row action buttons stay left of the divider when names are left-aligned
 - **文字卡片 / Text cards**: 剪贴板文字卡片徽章显示 `TEXT`；卡片关闭时固定中的预览窗保留；预览窗「固定为卡片」按文本类型重建卡片 — Text cards show a `TEXT` badge; a pinned preview survives closing the card; "pin to card" re-creates a text card
 - **列表与预览修复 / List & preview fixes**: exe/ico/lnk 等按完整路径缓存图标（不再整类共用一个图标）、行内按钮上下移动不再残留悬停高亮、ffmpeg 兜底视频音轨从当前位置起播（不再重复/静音） — Per-file icon caching for exe/ico/lnk, no stale row hover when moving over action buttons, ffmpeg-fallback audio starts at the current position (no double or missing sound)
 - **逐文件夹排序与图标预览 / Per-folder sort & icon preview**: 在全局默认排序基础上，仅对改成不同排序的文件夹单独记忆；表头 `▦` 切换图标预览模式（图片显示缩略图，方便找图），该模式与排序彼此独立、按文件夹单独记忆；图标模式下的预览/展开触发区与设置面板「触发区域 · 大图标视图」完全一致 — On top of the global default sort, only folders with a different sort remember their own order; the header `▦` toggles icon preview mode (image thumbnails for quick visual search), remembered per folder independently of sort; icon-mode hover trigger zone matches the settings panel's icon-view trigger area
+- **图标密度档位 / Icon density levels**: 图标预览模式下表头 `⊞1`–`⊞4` 按钮循环切换，或在设置「预览选项 → 图标密度」选择 宽松 / 标准 / 紧凑 / 极密（默认紧凑）；档位越高列数越多、格子越小，缩略图始终等比完整显示、绝不裁切；`Aa` 仍可显示/隐藏叠印名称 — In icon view the `⊞1`–`⊞4` header button cycles Loose / Normal / Compact / Ultra dense (default Compact), also available in Settings → Preview options → Icon density; higher levels mean more columns and smaller tiles, thumbnails always fit in full and are never cropped; `Aa` still toggles the overlaid names
+- **收藏图标分组按行跨列 / Favorites icon groups flow by row**: 收藏面板分组用图标模式时按网格行拆分成列块流入各列（行内不拆开），底部空间不足只换下一行而非整组换列，跨列续接处补色条，分组头不孤悬列底 — In Favorites icon mode, groups flow across columns one grid row at a time (tiles within a row stay together), so a lack of space at the bottom wraps only the next row instead of the whole group; continuation color bars mark column continuations and group headers never sit orphaned at a column bottom
+- **卡片列表与「离开不自动关闭」同桌面规则 / Card lists follow desktop keep-on-leave rules**: 卡片弹出的文件列表与桌面一级列表走同一套关闭逻辑：鼠标离开或切换目标时照常按延迟自动关闭（卡片直接预览同样离开即关）；只有二级子列表与列表内预览在开启「离开不自动关闭」后保持，点击外部位置才关闭 — File lists opened from cards share the desktop level-1 close logic: leaving or switching targets still closes them after the normal delay (direct card previews likewise close on leave); only level-2+ sub-lists and in-list previews stay when "Keep open on leave" is enabled, until you click elsewhere
 - **空格预览 / Space preview**: 在设置「预览选项」开启后，在资源管理器/桌面按 `Space` 开关键盘当前选中文件的预览（QuickLook 语义），预览中 `←`/`→` 切换上一个/下一个，再按 `Space` 关闭；与悬停预览并存，只在资源管理器/桌面且非输入态时拦截空格，按住空格有 300ms 重复死区 — Enable under Settings → Preview options: `Space` toggles the preview of the keyboard-selected file in Explorer/desktop (QuickLook semantics), `←`/`→` switch to the previous/next file, `Space` again closes; coexists with hover preview, only intercepted in Explorer/desktop and never while typing, with a 300ms hold-key dead zone
 - **筛选架 / Selection tray**: 预览文件时按 `M` 或点预览控制条上的 `＋` 把当前文件加入/移出屏幕右上角的筛选架（`✓` 表示已加入）；卡片左键预览、右键移除、可直接拖出到其他程序（OLE FileDrop），支持一键复制全部到文件夹、清空；会话级不持久化，架子空了自动收起 — Press `M` or click `＋` on the preview control bar while previewing to add/remove the current file from the top-right selection tray (`✓` = added); click a card to preview, right-click to remove, drag out to other apps (OLE FileDrop); copy all to a folder or clear; session-only and collapses when empty
 - **多选与区间选择 / Multi-select & range fill**: `Ctrl+单击` 逐项多选、`Shift+单击` 区间选择，点击行首序号区或配置的「进入多选」动作也可进入多选；已选首尾间夹着未选行时顶栏出现「区间选择」一键补齐；选中后支持 `Ctrl+A` 全选、`Esc` 取消、批量删除（可 `Ctrl+Z` 撤销）、`复制路径(N)`、拖到文件夹或收藏分组、「设为列表背景」等 — Ctrl+click toggles items, Shift+click selects a range, the row-number gutter or a configured "enter multi-select" action also enters multi-select; a "Range fill" button appears when unselected rows sit between the first and last selected; selected items support Ctrl+A, Esc, batch delete with Ctrl+Z undo, "Copy path (N)", dragging to folders or favorite groups, "Set as list background", etc.
@@ -242,6 +271,8 @@ Build with .NET Framework 4.x `csc.exe`; settings XAML is embedded and loaded at
 | `HoverSources.cs` | 悬停场景统一接口（`IHoverSource`） — Unified hover scene interface |
 | `DialogSupport.cs` | 打开/另存为对话框悬停与选入 — Open/Save dialog hover & pick |
 | `TcSupport.cs` / `PerchSupport.cs` | Total Commander / Perch（及 Obsidian 联动）悬停场景 — TC / Perch (Obsidian links) hover scenes |
+| `ArkeSupport.cs` | Arke（Rust/GPUI）悬停检测：WM_COPYDATA(state) 取目录 + UIA ListItem 取行 — Arke hover detection via WM_COPYDATA state API + UIA ListItem |
+| `RustyFilesSupport.cs` | rustyfiles（Rust/GPUI）悬停检测：UIA 地址栏面包屑取目录 + 文件列表 ListItem — rustyfiles hover detection via UIA address breadcrumbs + file-list ListItem |
 | `SlimScrollBar.cs` | 设置面板自绘细滚动条 — Settings self-drawn slim scrollbar |
 | `MciAudioSession.cs` / `IMediaSession.cs` | MP3 MCI 播放会话与统一接口 — MP3 MCI session & unified interface |
 | `Mp3Fixer.cs`（→ Mp3Fixer.exe） | 假 MP3 检测/批量转码工具 — Fake MP3 detect/batch transcode tool |

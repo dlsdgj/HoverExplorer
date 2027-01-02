@@ -20,6 +20,7 @@ namespace HoverExplorer
         private string _path;
         private bool _opened, _failed, _playing, _paused, _endedFired;
         private double _speed = 1.0;
+        private double _volume = 1.0;
         private TimeSpan _total;
         private Timer _poll;
 
@@ -53,6 +54,7 @@ namespace HoverExplorer
             mciSendString("set " + _alias + " time format milliseconds", null, 0, IntPtr.Zero);
             _total = ProbeLength(path, SendInt("status " + _alias + " length"));
             _opened = true;
+            if (_volume < 1.0) mciSendString("setaudio " + _alias + " volume to " + (int)(_volume * 1000), null, 0, IntPtr.Zero);
             var o = Opened; if (o != null) { try { o(); } catch { } }
             var e = EstimateReady; if (e != null) { try { e(_total.TotalMilliseconds); } catch { } }
             Play();
@@ -133,6 +135,20 @@ namespace HoverExplorer
 
         public void Toggle() { if (IsPlaying) Pause(); else Play(); }
 
+        // 音量 0-1：MCI mpegvideo 的 setaudio volume 取值 0-1000；打开前先记值，打开/重载后补设
+        public double Volume
+        {
+            get { return _volume; }
+            set
+            {
+                if (value < 0) value = 0;
+                if (value > 1) value = 1;
+                _volume = value;
+                if (_opened && !_failed)
+                    mciSendString("setaudio " + _alias + " volume to " + (int)(value * 1000), null, 0, IntPtr.Zero);
+            }
+        }
+
         // 倍速：MCI 的 speed 以"正常速"为 1000（百分比），与 WPF 的 SpeedRatio 换算
         public double SpeedRatio
         {
@@ -168,6 +184,7 @@ namespace HoverExplorer
                 mciSendString("set " + _alias + " time format milliseconds", null, 0, IntPtr.Zero);
                 _total = ProbeLength(path, SendInt("status " + _alias + " length"));
                 _opened = true;
+                if (_volume < 1.0) mciSendString("setaudio " + _alias + " volume to " + (int)(_volume * 1000), null, 0, IntPtr.Zero);
                 var o = Opened; if (o != null) { try { o(); } catch { } }
                 Play();
                 StartEndPoll();

@@ -296,6 +296,10 @@ namespace HoverExplorer
         public static bool PerchEnabled = true;
         // 标准文件对话框（打开/另存为）里的悬停识别：UIA 取列表项 + CDM_GETFOLDERPATH 取当前目录
         public static bool DialogEnabled = true;
+        // Arke（Rust/GPUI 文件管理器）悬停识别：WM_COPYDATA(state) 取目录 + UIA ListItem 取行与文件名
+        public static bool ArkeEnabled = true;
+        // rustyfiles（Rust/GPUI 文件管理器）悬停识别：UIA 地址栏面包屑取目录 + 文件列表 ListItem 取行
+        public static bool RustyFilesEnabled = true;
         // TC 排序模式声明：-1=自动(从 TC ini 推断，运行中临时改排序会错位)；0=名称↑ 1=名称↓
         // 2=日期↑ 3=日期↓ 4=大小↑ 5=大小↓ 6=扩展名↑ 7=扩展名↓。ini 推测不准时由用户显式指定
         public static int TcSortMode = -1;
@@ -333,6 +337,8 @@ namespace HoverExplorer
         public static bool ShowTips = true;
         public static bool HideTrayIcon = false;
         public static string TrayIconPath = "";
+        // 外部文件管理器可执行文件路径：HE 中点击文件夹用它打开；留空 = 系统默认（资源管理器）
+        public static string FileManagerPath = "";
         public static bool TrayShowExplorer = true;
         public static bool TrayShowPreview = true;
         public static bool TrayShowOrigSize = false;
@@ -456,6 +462,11 @@ namespace HoverExplorer
             new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         // 图标预览模式下是否显示瓦片文件名称（表头紧跟图标预览按钮的 Aa 按钮切换，全局记忆）
         public static bool IconPreviewShowNames = true;
+        // 图标模式瓦片卡片背景不透明度（0-255）：0=完全透出列表背景图，255=不透明
+        public static int IconTileBgAlpha = 255;
+        // 图标预览密度档位（全局记忆）：0=宽松 1=标准 2=紧凑(默认) 3=极密；
+        // 档位只决定列数/格子尺寸；缩略图始终等比完整显示，不裁切
+        public static int IconDensity = 2;
         public static string Language = "zh";
         public static string Theme = "light";
         // 桌面卡片配色索引（独立于 Theme：面板主题不影响卡片；卡片上滚轮可循环切换）
@@ -930,6 +941,8 @@ namespace HoverExplorer
                         case "TcEnabled": TcEnabled = Convert.ToBoolean(v); break;
                         case "PerchEnabled": PerchEnabled = Convert.ToBoolean(v); break;
                         case "DialogEnabled": DialogEnabled = Convert.ToBoolean(v); break;
+                        case "ArkeEnabled": ArkeEnabled = Convert.ToBoolean(v); break;
+                        case "RustyFilesEnabled": RustyFilesEnabled = Convert.ToBoolean(v); break;
                         case "TcSortMode": TcSortMode = Convert.ToInt32(v); break;
                         case "PreviewFiles": PreviewFiles = Convert.ToBoolean(v); break;
                         case "PreviewImage": PreviewImage = Convert.ToBoolean(v); break;
@@ -984,6 +997,7 @@ namespace HoverExplorer
                         case "ShowTips": ShowTips = Convert.ToBoolean(v); break;
                         case "HideTrayIcon": HideTrayIcon = Convert.ToBoolean(v); break;
                         case "TrayIconPath": TrayIconPath = Convert.ToString(v); break;
+                        case "FileManagerPath": FileManagerPath = Convert.ToString(v); break;
                         case "TrayShowExplorer": TrayShowExplorer = Convert.ToBoolean(v); break;
                         case "TrayShowPreview": TrayShowPreview = Convert.ToBoolean(v); break;
                         case "TrayShowOrigSize": TrayShowOrigSize = Convert.ToBoolean(v); break;
@@ -1111,6 +1125,8 @@ namespace HoverExplorer
                         case "FolderSortOverrides": ParseDirStringDict(v, FolderSortOverrides); break;
                         case "FolderIconPreview": ParseDirBoolDict(v, FolderIconPreview); break;
                         case "IconPreviewShowNames": IconPreviewShowNames = Convert.ToBoolean(v); break;
+                        case "IconTileBgAlpha": IconTileBgAlpha = Math.Max(0, Math.Min(255, Convert.ToInt32(v))); break;
+                        case "IconDensity": IconDensity = Math.Max(0, Math.Min(3, Convert.ToInt32(v))); break;
                         case "ListHeaderFontName": ListHeaderFontName = Convert.ToString(v); break;
                         case "ListHeaderFontSize": ListHeaderFontSize = Convert.ToSingle(v); break;
                         case "ListTitleFontName": ListTitleFontName = Convert.ToString(v); break;
@@ -1191,6 +1207,8 @@ namespace HoverExplorer
                 data["TcEnabled"] = TcEnabled;
                 data["PerchEnabled"] = PerchEnabled;
                 data["DialogEnabled"] = DialogEnabled;
+                data["ArkeEnabled"] = ArkeEnabled;
+                data["RustyFilesEnabled"] = RustyFilesEnabled;
                 data["TcSortMode"] = TcSortMode;
                 data["PreviewFiles"] = PreviewFiles;
                 data["PreviewImage"] = PreviewImage;
@@ -1238,6 +1256,7 @@ namespace HoverExplorer
                 data["ShowTips"] = ShowTips;
                 data["HideTrayIcon"] = HideTrayIcon;
                 data["TrayIconPath"] = TrayIconPath;
+                data["FileManagerPath"] = FileManagerPath;
                 data["TrayShowExplorer"] = TrayShowExplorer;
                 data["TrayShowPreview"] = TrayShowPreview;
                 data["TrayShowOrigSize"] = TrayShowOrigSize;
@@ -1329,6 +1348,8 @@ namespace HoverExplorer
                 data["FolderSortOverrides"] = new Dictionary<string, string>(FolderSortOverrides);
                 data["FolderIconPreview"] = new Dictionary<string, bool>(FolderIconPreview);
                 data["IconPreviewShowNames"] = IconPreviewShowNames;
+                data["IconTileBgAlpha"] = IconTileBgAlpha;
+                data["IconDensity"] = IconDensity;
                 data["ListHeaderFontName"] = ListHeaderFontName;
                 data["ListHeaderFontSize"] = ListHeaderFontSize;
                 data["ListTitleFontName"] = ListTitleFontName;

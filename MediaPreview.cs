@@ -40,6 +40,8 @@ internal static class MediaPreview
         }
     }
     internal static Color MAc { get { return Config.ListAc; } }
+    // AB 循环高亮色（按钮激活态 + 进度条 AB 区间标记，深/浅主题下都可见）
+    internal static readonly Color MAb = Color.FromArgb(255, 152, 0);
     // 未激活刻度点的淡色：背景与次要文字按 28% 混合，避免黑点过于显眼
     internal static Color MFaint
     {
@@ -773,12 +775,85 @@ internal static class MediaPreview
             Action updateMark = delegate { markBtn.Text = CullTray.Contains(path) ? "✓" : "＋"; };
             markBtn.Click += delegate { CullTray.Toggle(path); updateMark(); };
             updateMark();
+            // AB 循环按钮：三态循环 — 关闭 → 标记 A 点 → 标记 B 点并循环 A↔B → 取消（右键也可取消）
+            var abBtn = new Button { Text = "AB", Width = 30, FlatStyle = FlatStyle.Flat, ForeColor = MFg, BackColor = MBg, Font = new Font("Microsoft YaHei", 8) };
+            abBtn.FlatAppearance.BorderSize = 0;
+            abBtn.FlatAppearance.MouseOverBackColor = MHv;
+            abBtn.FlatAppearance.MouseDownBackColor = MHv;
+            double? abA = null, abB = null;   // 循环区间（秒）；abB 有值 = 循环进行中
+            Timer abTick = null;
+            DateTime abLastJump = DateTime.MinValue;
+            Action syncAbUi = null;
+            Action ensureAbTick = delegate
+            {
+                if (abTick == null)
+                {
+                    abTick = new Timer { Interval = 30 };
+                    abTick.Tick += delegate
+                    {
+                        if (!abA.HasValue || !abB.HasValue) return;
+                        if (!session.IsLoaded || !session.IsPlaying) return;
+                        double dur = session.Duration.TotalSeconds;
+                        if (dur <= 0) return;
+                        // 刚跳回 A 点、Position 尚未更新的短暂窗口：避免同一轮连续重复 Seek
+                        if ((DateTime.Now - abLastJump).TotalMilliseconds < 150) return;
+                        if (session.Position.TotalSeconds >= abB.Value)
+                        {
+                            abLastJump = DateTime.Now;
+                            session.SeekRatio(Math.Max(0.0, Math.Min(0.999, abA.Value / dur)));
+                        }
+                    };
+                }
+                if (!abTick.Enabled) abTick.Start();
+            };
+            syncAbUi = delegate
+            {
+                bool hasA = abA.HasValue, looping = hasA && abB.HasValue;
+                abBtn.Text = (hasA && !looping) ? "A" : "AB";
+                abBtn.ForeColor = hasA ? MAb : MFg;
+                Tips.Set(abBtn, I18n.T(looping ? "ab_loop_on" : (hasA ? "ab_loop_a" : "ab_loop_off")));
+                double dur = session.Duration.TotalSeconds;
+                if (hasA && dur > 0)
+                    prog.SetAbRange(abA.Value / dur, abB.HasValue ? (double?)(abB.Value / dur) : null);
+                else
+                    prog.SetAbRange(null, null);
+                if (looping) ensureAbTick();
+                else if (abTick != null) abTick.Stop();
+            };
+            abBtn.Click += delegate
+            {
+                double dur = session.Duration.TotalSeconds;
+                if (dur <= 0) return;
+                double cur = Math.Max(0.0, Math.Min(dur, session.Position.TotalSeconds));
+                if (!abA.HasValue)
+                {
+                    abA = cur; abB = null;   // 标记 A 点
+                }
+                else if (!abB.HasValue)
+                {
+                    if (cur <= abA.Value + 0.2) abA = cur;   // 与 A 点相同或在其之前：视为重新标记 A 点
+                    else abB = cur;                          // 标记 B 点并开始循环
+                }
+                else
+                {
+                    abA = null; abB = null;   // 取消循环
+                }
+                syncAbUi();
+            };
+            abBtn.MouseUp += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Right || !abA.HasValue) return;
+                abA = null; abB = null;
+                syncAbUi();
+            };
+            syncAbUi();
             bar.Controls.Add(btn);
             bar.Controls.Add(lblTime);
             bar.Controls.Add(ruler);          // 鱼眼尺嵌在时间之后
             bar.Controls.Add(muteBtn);
             bar.Controls.Add(volBar);
             bar.Controls.Add(markBtn);
+            bar.Controls.Add(abBtn);
             bar.Controls.Add(speedBtn);
             bar.Controls.Add(cls);
             Action layoutBar = delegate
@@ -793,6 +868,7 @@ internal static class MediaPreview
                 volBar.SetBounds(right - 56, lineTop + 4, 56, 16); right -= 60;
                 muteBtn.SetBounds(right - 26, lineTop, 26, 24); right -= 30;
                 markBtn.SetBounds(right - 30, lineTop, 30, 24); right -= 34;
+                abBtn.SetBounds(right - 30, lineTop, 30, 24); right -= 34;
                 // 当前倍速提示固定紧跟在刻度尺右侧（尺子先扣掉它的占位，两者永不重叠）
                 int readoutW = speedOn ? Dpi.S(46) : 0;
                 right -= readoutW;
@@ -1015,7 +1091,22 @@ internal static class MediaPreview
             };
             session.Ended += delegate
             {
-                if (session.IsVideo) handleVideoEnded();
+                if (session.IsVideo)
+                {
+                    // AB 循环中播到结尾：回到 A 点继续循环，不执行结束动作
+                    if (abA.HasValue && abB.HasValue)
+                    {
+                        double dur = session.Duration.TotalSeconds;
+                        if (dur > 0)
+                        {
+                            session.SeekRatio(Math.Max(0.0, Math.Min(0.999, abA.Value / dur)));
+                            session.Play();
+                            btn.Text = "❚❚";
+                            return;
+                        }
+                    }
+                    handleVideoEnded();
+                }
                 else btn.Text = "▶";
             };
 
@@ -1044,6 +1135,7 @@ internal static class MediaPreview
             panel.Disposed += delegate
             {
                 try { tick.Stop(); tick.Dispose(); } catch { }
+                if (abTick != null) { try { abTick.Stop(); abTick.Dispose(); } catch { } abTick = null; }
             };
             return panel;
         }
@@ -1556,6 +1648,9 @@ internal static class MediaPreview
                 set { _ratio = value < 0 ? 0 : (value > 1 ? 1 : value); Invalidate(); }
             }
             public event Action<double> Seek;
+            // AB 循环区间标记（比例 0-1；只进度条设置，音量条不设置）
+            private double? _abA, _abB;
+            public void SetAbRange(double? a, double? b) { _abA = a; _abB = b; Invalidate(); }
 
             public SeekBar()
             {
@@ -1655,6 +1750,21 @@ internal static class MediaPreview
                 if (fw > 0)
                     using (var b = new SolidBrush(MMu))
                         g.FillRectangle(b, 4, y, fw, trackH);
+                // AB 循环区间：A..B 淡色带 + 两端竖线标记
+                if (_abA.HasValue || _abB.HasValue)
+                {
+                    int trackW = Math.Max(1, Width - 8);
+                    int ax = 4 + (int)Math.Round(trackW * Math.Max(0.0, Math.Min(1.0, _abA ?? 0.0)));
+                    int bx = 4 + (int)Math.Round(trackW * Math.Max(0.0, Math.Min(1.0, _abB ?? 1.0)));
+                    if (_abB.HasValue && bx > ax)
+                        using (var b = new SolidBrush(Color.FromArgb(80, MAb)))
+                            g.FillRectangle(b, ax, y - 1, bx - ax, trackH + 2);
+                    using (var p = new Pen(MAb, 2f))
+                    {
+                        if (_abA.HasValue) g.DrawLine(p, ax, 1, ax, Height - 2);
+                        if (_abB.HasValue) g.DrawLine(p, bx, 1, bx, Height - 2);
+                    }
+                }
             }
 
             protected override void OnMouseDown(MouseEventArgs e)

@@ -74,11 +74,78 @@ namespace HoverExplorer
         [DllImport("user32.dll")]
         private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
+        [DllImport("user32.dll")]
+        private static extern int GetDlgCtrlID(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendTextTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam,
+            uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
         private const uint GW_OWNER = 4;
+        private const uint WM_SETTEXT = 0x000C;
+        private const uint WM_COMMAND = 0x0111;
+        private const uint BM_CLICK = 0x00F5;
 
         internal static bool IsDialogAlive(IntPtr dlg)
         {
             try { return dlg != IntPtr.Zero && IsWindow(dlg); } catch { return false; }
+        }
+
+        private static bool _sceneCached;
+        private static bool _lastScene;
+        private static DateTime _sceneAt = DateTime.MinValue;
+        // 供 Program 每 tick 调用：检测文件对话框场景的开/关跃迁，并同步下划线判定缓存。
+        // 打开/关闭瞬间返回 true，触发桌面卡片/文件列表/收藏列表主动重绘，不必等鼠标移动。
+        internal static bool SceneChanged()
+        {
+            if ((DateTime.UtcNow - _sceneAt).TotalMilliseconds < 120) return false;
+            bool now = ResolveActiveDialog() != IntPtr.Zero;
+            _sceneAt = DateTime.UtcNow;
+            _sceneCached = now;
+            bool changed = now != _lastScene;
+            _lastScene = now;
+            return changed;
+        }
+
+        // 供标题下划线等纯视觉用途：轻量判断当前是否处于文件对话框场景。
+        // 双向短缓存避免一帧内每行重绘都走 UIA（真 300ms / 假 200ms，对话框弹出后最多滞后 200ms）。
+        internal static bool IsInDialogScene()
+        {
+            double ms = (DateTime.UtcNow - _sceneAt).TotalMilliseconds;
+            if (_sceneCached ? ms < 300 : ms < 200) return _sceneCached;
+            _sceneAt = DateTime.UtcNow;
+            _sceneCached = ResolveActiveDialog() != IntPtr.Zero;
+            return _sceneCached;
+        }
+
+        // 是否"另存为"对话框（区别于"打开"）：标题含"另存为/Save As"，或 OK 按钮为"保存/Save"而非"打开/Open"
+        internal static bool IsSaveAs(IntPtr dlg)
+        {
+            try
+            {
+                if (!IsDialogAlive(dlg)) return false;
+                var sb = new StringBuilder(256);
+                NativeMethods.GetWindowTextW(dlg, sb, sb.Capacity);
+                string title = sb.ToString();
+                if (title.IndexOf("另存为", StringComparison.Ordinal) >= 0
+                    || title.IndexOf("Save As", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                IntPtr ok = FindOkButton(dlg);
+                if (ok != IntPtr.Zero)
+                {
+                    var b = new StringBuilder(64);
+                    NativeMethods.GetWindowTextW(ok, b, b.Capacity);
+                    string t = b.ToString();
+                    if ((t.IndexOf("保存", StringComparison.Ordinal) >= 0
+                         || t.IndexOf("Save", StringComparison.OrdinalIgnoreCase) >= 0)
+                        && t.IndexOf("打开", StringComparison.Ordinal) < 0
+                        && t.IndexOf("Open", StringComparison.OrdinalIgnoreCase) < 0) return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         // 对话框是否处于前台（或其所属进程窗口在前台）：历史·收藏面板据此判断"选入对话框"还是"打开"
@@ -99,62 +166,185 @@ namespace HoverExplorer
             catch { return false; }
         }
 
-        // 当前应视为"文件对话框场景"的句柄：优先最近命中的对话框；
-        // 否则从前台窗口向上探测（首次打开对话框、还没点任何文件时 ActiveDialog 仍是 0）。
-        // 用"存在文件名输入框"确认是真文件对话框，避免把 MessageBox 等普通 #32770 误判。
+        // 可作为 HE 列表目标的对话框条件：存活、可见、非本进程窗口（防同线程/自窗口 UIA 死锁），
+        // 且是文件对话框（有文件名框）或"选择文件夹"对话框（经典目录树 SHBrowseForFolder 或 Folder: 下拉框）。
+        // 不要求对话框仍是前台——点击 HE 面板时焦点会落到 HE 窗口，但对话框仍在显示中，列表仍应输入到它。
+        private static bool AsDialogTarget(IntPtr h)
+        {
+            try
+            {
+                if (h == IntPtr.Zero || !IsDialogAlive(h) || !NativeMethods.IsWindowVisible(h)) return false;
+                uint pid;
+                NativeMethods.GetWindowThreadProcessId(h, out pid);
+                if (pid != 0 && pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id) return false;
+                FindFileNameEdit(h);   // 顺带填充 _dlgIsFolderPick / _dlgTreeHwnd 缓存
+                if (_fnDlg == h && _dlgIsFolderPick) return true;
+                return _fnEdit != null;
+            }
+            catch { return false; }
+        }
+
+        // 列表点击/构建面板时解析目标对话框：优先该面板已绑定的对话框（仍有效时），
+        // 否则用 ResolveActiveDialog（前台优先 → 最近记录的 → 屏幕上可见的其它文件/选文件夹对话框）。
+        internal static IntPtr ResolveTargetDialog(IntPtr preferred)
+        {
+            if (AsDialogTarget(preferred))
+            {
+                ActiveDialog = preferred;
+                return preferred;
+            }
+            return ResolveActiveDialog();
+        }
+
+        // 当前应视为"文件对话框场景"的句柄：前台窗口所在的文件/选文件夹对话框优先（用文件名框或目录树
+        // 排除 MessageBox 等普通 #32770）；前台是 HE 面板或别的程序时，回退到最近命中的或可见的对话框。
         internal static IntPtr ResolveActiveDialog()
         {
-            if (IsDialogForeground(ActiveDialog) && FindFileNameEdit(ActiveDialog) != null) return ActiveDialog;
             try
             {
                 IntPtr fg = GetForegroundWindow();
-                if (fg == IntPtr.Zero) return IntPtr.Zero;
-                IntPtr dlg = AncestorOfClass(fg, "#32770");
-                if (dlg == IntPtr.Zero || !IsDialogAlive(dlg)) return IntPtr.Zero;
-                if (FindFileNameEdit(dlg) == null) return IntPtr.Zero;
-                if (!IsDialogForeground(dlg)) return IntPtr.Zero;
-                ActiveDialog = dlg;   // 回填，供后续面板/行操作沿用同一次会话
-                return dlg;
+                if (fg != IntPtr.Zero)
+                {
+                    IntPtr fgDlg = AncestorOfClass(fg, "#32770");
+                    if (AsDialogTarget(fgDlg))
+                    {
+                        ActiveDialog = fgDlg;   // 回填，供后续面板/行操作沿用同一次会话
+                        return fgDlg;
+                    }
+                }
             }
-            catch { return IntPtr.Zero; }
+            catch { }
+
+            if (AsDialogTarget(ActiveDialog)) return ActiveDialog;
+
+            // 500ms 节流的全窗口枚举兜底：处理对话框刚弹出、ActiveDialog 尚未被悬停回填的情况
+            if ((DateTime.UtcNow - _lastDlgEnumAt).TotalMilliseconds >= 500)
+            {
+                _lastDlgEnumAt = DateTime.UtcNow;
+                IntPtr found = IntPtr.Zero;
+                try
+                {
+                    NativeMethods.EnumWindows(delegate(IntPtr h, IntPtr l)
+                    {
+                        if (NativeMethods.GetClassOf(h) != "#32770") return true;
+                        if (!AsDialogTarget(h)) return true;
+                        found = h;
+                        return false;
+                    }, IntPtr.Zero);
+                }
+                catch { }
+                if (found != IntPtr.Zero)
+                {
+                    ActiveDialog = found;
+                    return found;
+                }
+            }
+            return IntPtr.Zero;
         }
+
+        private static DateTime _lastDlgEnumAt = DateTime.MinValue;
 
         private static IntPtr _fnDlg;
         private static AutomationElement _fnEdit;
+        private static bool _dlgIsFolderPick;   // 当前缓存的对话框是"选择文件夹"弹窗
+        private static bool _dlgHasTree;        // 当前缓存的对话框含可见/存在的 SysTreeView32 目录树
+        private static IntPtr _dlgTreeHwnd;
 
-        // 对话框"文件名"输入框（标准控件 AutomationId=1148 的 ComboBox 内的 Edit）
+        internal static bool IsFolderDialog(IntPtr dlg)
+        {
+            FindFileNameEdit(dlg);
+            return _fnDlg == dlg && _dlgIsFolderPick;
+        }
+
+        // 对话框"文件名/文件夹"输入框（标准控件 AutomationId=1148 的 ComboBox 内的 Edit）；
+        // 同一趟顺手标记是否"选择文件夹"对话框及是否带目录树，供路径分发用。
         private static AutomationElement FindFileNameEdit(IntPtr dlg)
         {
-            if (_fnDlg == dlg && (_fnEdit != null)) return _fnEdit;
+            if (_fnDlg == dlg)
+            {
+                if (_fnEdit == null) return null;   // 已查过：经典目录树对话框无 ComboBox 文件名框，直接复用标记
+                try { int _ = _fnEdit.Current.NativeWindowHandle; return _fnEdit; }
+                catch { _fnDlg = IntPtr.Zero; _fnEdit = null; }   // 对话框换目录后旧元素失效则重找
+            }
             _fnDlg = dlg; _fnEdit = null;
+            _dlgIsFolderPick = false; _dlgHasTree = false; _dlgTreeHwnd = IntPtr.Zero;
+            // 原生树控件与 Shell 文件视图检测（无 UIA，开销小）
+            try
+            {
+                IntPtr treeHwnd = IntPtr.Zero;
+                NativeMethods.EnumChildWindows(dlg, delegate(IntPtr h, IntPtr l)
+                {
+                    if (NativeMethods.GetClassOf(h) == "SysTreeView32" && NativeMethods.IsWindowVisible(h)) { treeHwnd = h; return false; }
+                    return true;
+                }, IntPtr.Zero);
+                _dlgTreeHwnd = treeHwnd;
+                _dlgHasTree = treeHwnd != IntPtr.Zero;
+            }
+            catch { }
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(dlg);
+                if (root != null)
+                {
+                    AutomationElement combo = null;
+                    try { combo = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "1148")); } catch { }
+                    if (combo == null)
+                    {
+                        var combos = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox));
+                        for (int i = 0; i < combos.Count && combo == null; i++)
+                        {
+                            string n = "";
+                            try { n = combos[i].Current.Name ?? ""; } catch { }
+                            if (n.IndexOf("文件名", StringComparison.OrdinalIgnoreCase) >= 0
+                                || n.IndexOf("文件", StringComparison.OrdinalIgnoreCase) >= 0
+                                || n.IndexOf("文件夹", StringComparison.OrdinalIgnoreCase) >= 0
+                                || n.IndexOf("File name", StringComparison.OrdinalIgnoreCase) >= 0
+                                || n.IndexOf("Folder", StringComparison.OrdinalIgnoreCase) >= 0) combo = combos[i];
+                        }
+                    }
+                    string comboName = "";
+                    if (combo != null) { try { comboName = combo.Current.Name ?? ""; } catch { } }
+                    AutomationElement edit = null;
+                    if (combo != null)
+                    {
+                        try { edit = combo.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)); } catch { }
+                        if (edit == null) edit = combo;
+                    }
+                    _fnEdit = edit;
+                    bool labelIsFolder = comboName.IndexOf("文件夹", StringComparison.Ordinal) >= 0
+                                      || (comboName.IndexOf("Folder", StringComparison.OrdinalIgnoreCase) >= 0
+                                          && comboName.IndexOf("File name", StringComparison.OrdinalIgnoreCase) < 0);
+                    bool labelIsFile = comboName.IndexOf("文件名", StringComparison.Ordinal) >= 0
+                                    || comboName.IndexOf("File name", StringComparison.OrdinalIgnoreCase) >= 0;
+                    // 经典 SHBrowseForFolder：有目录树且无 Shell 文件列表视图；或现代 Folder: 下拉框
+                    _dlgIsFolderPick = (_dlgHasTree && !HasShellFileView(dlg))
+                                    || (labelIsFolder && !labelIsFile);
+                    Log("fnedit:" + dlg, "edit ok=" + (edit != null) + " folderPick=" + _dlgIsFolderPick + " tree=" + _dlgHasTree + " comboName=" + comboName);
+                }
+            }
+            catch { }
+            return _fnEdit;
+        }
+
+        // 找"文件夹路径"输入框（非 ComboBox 的独立 Edit，如 BIF_EDITBOX 或现代 Folder 路径 Edit）
+        private static AutomationElement FindFolderPathEdit(IntPtr dlg)
+        {
             try
             {
                 AutomationElement root = AutomationElement.FromHandle(dlg);
                 if (root == null) return null;
-                AutomationElement combo = null;
-                try { combo = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "1148")); } catch { }
-                if (combo == null)
+                var edits = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+                for (int i = 0; i < edits.Count && i < 20; i++)
                 {
-                    var combos = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox));
-                    for (int i = 0; i < combos.Count && combo == null; i++)
-                    {
-                        string n = "";
-                        try { n = combos[i].Current.Name ?? ""; } catch { }
-                        if (n.IndexOf("文件名", StringComparison.OrdinalIgnoreCase) >= 0
-                            || n.IndexOf("File name", StringComparison.OrdinalIgnoreCase) >= 0) combo = combos[i];
-                    }
+                    string n = "";
+                    try { n = edits[i].Current.Name ?? ""; } catch { }
+                    if (n.IndexOf("搜索", StringComparison.Ordinal) >= 0 || n.IndexOf("Search", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    if (n.IndexOf("文件夹", StringComparison.Ordinal) >= 0 || n.IndexOf("Folder", StringComparison.OrdinalIgnoreCase) >= 0
+                        || SafeVal(edits[i], false) == "1150") return edits[i];
                 }
-                AutomationElement edit = null;
-                if (combo != null)
-                {
-                    try { edit = combo.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)); } catch { }
-                    if (edit == null) edit = combo;
-                }
-                _fnEdit = edit;
-                Log("fnedit:" + dlg, "filename edit=" + (edit == null ? "null" : ("ok aid=" + SafeVal(edit, false) + " name=" + SafeVal(edit, true))));
             }
             catch { }
-            return _fnEdit;
+            return null;
         }
 
         private static string SafeVal(AutomationElement e, bool name)
@@ -164,98 +354,370 @@ namespace HoverExplorer
 
         private static bool SetEditValue(AutomationElement edit, string text)
         {
+            if (edit == null) return false;
             try
             {
                 object pat;
-                if (edit != null && edit.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && pat != null)
+                if (edit.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && pat != null)
                 {
                     ((ValuePattern)pat).SetValue(text);
                     return true;
                 }
             }
             catch { }
-            return false;
+            return SetNativeEditText(edit, text);
         }
 
-        // 把文件名列表填进对话框（多选 → "a.txt" "b.txt"），不提交，仍由用户点"打开/保存"
+        private static bool SetNativeEditText(AutomationElement edit, string text)
+        {
+            try
+            {
+                IntPtr eh = new IntPtr(edit.Current.NativeWindowHandle);
+                if (eh == IntPtr.Zero) return false;
+                IntPtr res;
+                IntPtr r = SendTextTimeout(eh, WM_SETTEXT, IntPtr.Zero, text, NativeMethods.SMTO_ABORTIFHUNG, 800, out res);
+                return r != IntPtr.Zero;
+            }
+            catch { return false; }
+        }
+
+        // 导航专用：UIA 写值后再写原生 Edit，确保跨进程 ComboBox 的 Win32 编辑缓冲同步更新
+        private static bool SetEditTextHard(AutomationElement edit, string text)
+        {
+            bool ok = SetEditValue(edit, text);
+            bool ok2 = SetNativeEditText(edit, text);
+            return ok || ok2;
+        }
+
+        // 把文件名列表填进对话框（多选 → "a.txt" "b.txt"），不提交，仍由用户点"打开/保存"；
+        // 若全部文件同处一个目录则先让对话框进该目录，再只填文件名列表（不带一长串完整路径）。
         internal static bool FillFileNames(IntPtr dlg, IList<string> names)
         {
             if (!IsDialogAlive(dlg) || names == null || names.Count == 0) return false;
             var edit = FindFileNameEdit(dlg);
             if (edit == null) return false;
-            var sb = new StringBuilder();
+            var shortSb = new StringBuilder();
+            var fullSb = new StringBuilder();
+            string commonDir = null;
+            bool sameDirAll = true;
             foreach (var n in names)
             {
                 if (string.IsNullOrEmpty(n)) continue;
-                if (sb.Length > 0) sb.Append(' ');
-                sb.Append('"').Append(n.Replace("\"", "")).Append('"');
+                string fullP = Path.GetFullPath(n);
+                string d = Path.GetDirectoryName(fullP);
+                if (commonDir == null) commonDir = d;
+                else if (!SameFolder(commonDir, d)) sameDirAll = false;
+                if (shortSb.Length > 0) shortSb.Append(' ');
+                shortSb.Append('"').Append(Path.GetFileName(fullP).Replace("\"", "")).Append('"');
+                if (fullSb.Length > 0) fullSb.Append(' ');
+                fullSb.Append('"').Append(fullP.Replace("\"", "")).Append('"');
             }
-            if (sb.Length == 0) return false;
-            bool ok = SetEditValue(edit, sb.ToString());
-            Log("fill:" + dlg, "fill count=" + names.Count + " ok=" + ok + " text=" + sb);
+            if (shortSb.Length == 0) return false;
+            if (sameDirAll && !string.IsNullOrEmpty(commonDir) && Directory.Exists(commonDir))
+            {
+                if (SameFolder(GetFolderFresh(dlg), commonDir))
+                {
+                    bool okSame = SetEditTextHard(edit, shortSb.ToString());
+                    Log("fill:" + dlg, "fill short names in current folder ok=" + okSame);
+                    return okSame;
+                }
+                return NavigateCore(dlg, commonDir, shortSb.ToString(), fullSb.ToString(), false);
+            }
+            bool ok = SetEditTextHard(edit, fullSb.ToString());
+            Log("fill:" + dlg, "fill full paths ok=" + ok);
             return ok;
         }
 
-        // 把完整路径选入对话框的文件名框（文件/文件夹均可），不提交时用户仍需点对话框的"打开/保存"。
-        // 用完整路径而非 Name，这样从 HE 面板（当前目录可能已 Navigate 到别处）选中的条目也能正确定位。
+        // 把文件选入对话框：若对话框当前不在该文件所在目录，先导航进目录、确认后再填纯文件名（而非完整路径）；
+        // 若本来就在该目录则直接写文件名。不提交时由用户点对话框的"打开/保存"。
         internal static bool SelectInDialog(IntPtr dlg, string path, bool submit)
         {
             if (!IsDialogAlive(dlg) || string.IsNullOrEmpty(path)) return false;
+            if (Directory.Exists(path)) return Navigate(dlg, path);   // 目录一律导航，不塞文件名框
             var edit = FindFileNameEdit(dlg);
             if (edit == null) return false;
-            string quoted = "\"" + path.Replace("\"", "") + "\"";
-            if (!SetEditValue(edit, quoted)) return false;
-            Log("select:" + path, "select in dialog ok=" + true + " submit=" + submit);
-            if (!submit) return true;
-            try
+            string fullPath = Path.GetFullPath(path);
+            string dir = Path.GetDirectoryName(fullPath);
+            string fileName = Path.GetFileName(fullPath);
+            string shortText = fileName.IndexOf(' ') >= 0 ? "\"" + fileName + "\"" : fileName;
+            string fullFallback = "\"" + fullPath.Replace("\"", "") + "\"";
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+                return SetEditTextHard(edit, fullFallback);
+            string curDir = GetFolderFresh(dlg);
+            if (SameFolder(curDir, dir))
             {
-                IntPtr okBtn = NativeMethods.GetDlgItem(dlg, 1);
-                if (okBtn != IntPtr.Zero)
-                {
-                    NativeMethods.SendMessageW(okBtn, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
-                    return true;
-                }
+                if (!SetEditTextHard(edit, shortText)) return false;
+                Log("select:" + fullPath, "select short name in same folder ok submit=" + submit);
+                if (submit) SendDefault(dlg, FindOkButton(dlg), true);
+                return true;
             }
-            catch { }
-            return false;
+            return NavigateCore(dlg, dir, shortText, fullFallback, submit);
         }
 
-        // 让对话框进入指定文件夹：路径补结尾反斜杠后触发对话框默认按钮（AutomationId=1），
-        // 标准对话框会把"目录\"当导航而不是文件名；按钮不可用时退回聚焦+回车
+        // 规范化目录路径：盘符根目录（C:\）保留反斜杠，其它目录去掉结尾反斜杠，避免 Path.GetFullPath("C:") 歧义
+        private static string CleanDirPath(string dir)
+        {
+            string p = Path.GetFullPath(dir);
+            if (p.Length > 3) p = p.TrimEnd('\\');
+            return p;
+        }
+
+        private static string GetFolderFresh(IntPtr dlg)
+        {
+            _dirHwnd = IntPtr.Zero;
+            _dirAt = DateTime.MinValue;
+            return GetFolder(dlg);
+        }
+
+        // 让对话框进入指定文件夹（打开/另存为通用）：文件名框写入"目录\"并触发 IDOK 默认命令，
+        // 标准对话框把目录路径当导航而不是打开/保存目标（另存为不再把目录留在文件名框里）；
+        // 再用非阻塞定时器核对当前目录，未跳转且能确认时才补发按钮/回车。
         internal static bool Navigate(IntPtr dlg, string dir)
+        {
+            return NavigateCore(dlg, dir, null, null, false);
+        }
+
+        // fillAfterNav != null：确认进入目标目录后把文件名框写成该短文件名（选文件流程）；
+        // fullFallback：导航多次仍未确认成功时的兜底文本（完整路径），避免短文件名落在错误目录里。
+        private static bool NavigateCore(IntPtr dlg, string dir, string fillAfterNav, string fullFallback, bool submitAfter)
         {
             if (!IsDialogAlive(dlg) || string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
             var edit = FindFileNameEdit(dlg);
             if (edit == null) return false;
-            string text = dir.EndsWith("\\") ? dir : dir + "\\";
-            if (!SetEditValue(edit, text)) return false;
-            bool ok = false;
-            // 用 IDOK 按钮的 BM_CLICK 提交（跨进程安全）：文件名框里是"目录\"时对话框会进入该目录。
-            // 比模拟回车可靠——回车依赖焦点真的落在文件名框（UIA SetFocus 可能失败，回车被列表吃掉）
+            string fullDir = CleanDirPath(dir);
+            string text = fullDir.EndsWith("\\") ? fullDir : fullDir + "\\";
+            if (!SetEditTextHard(edit, text)) return false;
+            IntPtr okBtn = FindOkButton(dlg);
+            bool delivered = SendDefault(dlg, okBtn, false);
+            ScheduleNavVerify(dlg, fullDir, text, edit, okBtn, delivered, fillAfterNav, fullFallback, submitAfter);
+            Log("nav:" + dir, "navigate " + fullDir + " fillFile=" + (fillAfterNav ?? "-") + " delivered=" + delivered);
+            return true;
+        }
+
+        // 在"选择文件夹"对话框里选中/定位指定文件夹（不自动点确定）：
+        // 经典树形 SHBrowseForFolder → 跨进程 BFFM_SETSELECTIONW；现代 Folder: 下拉框 → 写入目录路径。
+        internal static bool SelectFolderInDialog(IntPtr dlg, string dir, bool submit)
+        {
+            if (!IsDialogAlive(dlg) || string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            FindFileNameEdit(dlg);   // 确保 _dlgHasTree / _fnEdit 缓存已建立
+            string fullDir = CleanDirPath(dir);
+            if (_dlgHasTree && SendBffmSetSelection(dlg, fullDir))
+            {
+                var editForText = _fnEdit != null ? _fnEdit : FindFolderPathEdit(dlg);
+                if (editForText != null) SetEditTextHard(editForText, fullDir);
+                Log("fdir:" + fullDir, "folder-pick BFFM_SETSELECTION sent " + fullDir);
+                if (submit) SendDefault(dlg, FindOkButton(dlg), true);
+                return true;
+            }
+            AutomationElement target = _fnEdit != null ? _fnEdit : FindFolderPathEdit(dlg);
+            if (target != null && SetEditTextHard(target, fullDir))
+            {
+                Log("fdir:" + fullDir, "folder-pick set folder field " + fullDir);
+                if (submit) SendDefault(dlg, FindOkButton(dlg), true);
+                return true;
+            }
+            // 没有可写目录框时退回普通目录导航（先进入该文件夹让用户看到内容）
+            return Navigate(dlg, fullDir);
+        }
+
+        // 跨进程 BFFM_SETSELECTIONW（WM_USER+103）：路径字符串须位于对话框进程地址空间内，
+        // 因此在目标进程 VirtualAllocEx 写入 UTF-16 路径后发消息，用完 VirtualFreeEx + CloseHandle。
+        private static bool SendBffmSetSelection(IntPtr dlg, string fullDir)
+        {
+            IntPtr proc = IntPtr.Zero, local = IntPtr.Zero, remote = IntPtr.Zero;
             try
             {
-                IntPtr okBtn = NativeMethods.GetDlgItem(dlg, 1);
-                if (okBtn != IntPtr.Zero)
+                uint pid;
+                NativeMethods.GetWindowThreadProcessId(dlg, out pid);
+                if (pid == 0) return false;
+                proc = NativeMethods.OpenProcess(NativeMethods.PROCESS_VM_OPERATION | NativeMethods.PROCESS_VM_WRITE, false, pid);
+                if (proc == IntPtr.Zero) return false;
+                byte[] bytes = Encoding.Unicode.GetBytes(fullDir + "\0");
+                uint size = (uint)bytes.Length;
+                local = Marshal.AllocHGlobal((int)size);
+                Marshal.Copy(bytes, 0, local, bytes.Length);
+                remote = NativeMethods.VirtualAllocEx(proc, IntPtr.Zero, size, NativeMethods.MEM_COMMIT, NativeMethods.PAGE_READWRITE);
+                if (remote == IntPtr.Zero) return false;
+                uint written;
+                if (!NativeMethods.WriteProcessMemory(proc, remote, local, size, out written) || written != size) return false;
+                // BFFM_SETSELECTION 消息本身返回 void(0)，用 SendMessageTimeoutW 的返回值判断是否送达处理
+                IntPtr res;
+                IntPtr ok = NativeMethods.SendMessageTimeoutW(dlg, (uint)(0x0400 + 103), (IntPtr)1, remote,
+                    NativeMethods.SMTO_ABORTIFHUNG, 1500, out res);
+                return ok != IntPtr.Zero;
+            }
+            catch { return false; }
+            finally
+            {
+                try { if (remote != IntPtr.Zero && proc != IntPtr.Zero) NativeMethods.VirtualFreeEx(proc, remote, 0, NativeMethods.MEM_RELEASE); } catch { }
+                try { if (local != IntPtr.Zero) Marshal.FreeHGlobal(local); } catch { }
+                try { if (proc != IntPtr.Zero) NativeMethods.CloseHandle(proc); } catch { }
+            }
+        }
+
+        // 查找对话框的"打开/保存"按钮：优先 Button 类且控件 ID=1，找不到再按按钮文字匹配（另存为是"保存"）
+        private static IntPtr FindOkButton(IntPtr dlg)
+        {
+            try
+            {
+                IntPtr direct = NativeMethods.GetDlgItem(dlg, 1);
+                if (direct != IntPtr.Zero && NativeMethods.GetClassOf(direct) == "Button") return direct;
+                IntPtr byId = IntPtr.Zero, byText = IntPtr.Zero;
+                NativeMethods.EnumChildWindows(dlg, delegate(IntPtr h, IntPtr l)
                 {
-                    NativeMethods.SendMessageW(okBtn, 0x00F5, IntPtr.Zero, IntPtr.Zero);   // BM_CLICK
-                    ok = true;
+                    if (NativeMethods.GetClassOf(h) != "Button") return true;
+                    if (GetDlgCtrlID(h) == 1) { byId = h; return false; }
+                    if (byText == IntPtr.Zero && NativeMethods.IsWindowVisible(h))
+                    {
+                        var sb = new StringBuilder(64);
+                        NativeMethods.GetWindowTextW(h, sb, sb.Capacity);
+                        string t = sb.ToString();
+                        if (t.IndexOf("打开", StringComparison.Ordinal) >= 0
+                            || t.IndexOf("保存", StringComparison.Ordinal) >= 0
+                            || t.IndexOf("选择", StringComparison.Ordinal) >= 0
+                            || t.IndexOf("确定", StringComparison.Ordinal) >= 0
+                            || t.IndexOf("Open", StringComparison.OrdinalIgnoreCase) >= 0
+                            || t.IndexOf("Save", StringComparison.OrdinalIgnoreCase) >= 0
+                            || t.IndexOf("Select", StringComparison.OrdinalIgnoreCase) >= 0) byText = h;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (byId != IntPtr.Zero) return byId;
+                return byText != IntPtr.Zero ? byText : direct;
+            }
+            catch { return IntPtr.Zero; }
+        }
+
+        // 触发对话框默认动作：useBmClick=true 走按钮 BM_CLICK，否则给对话框本体发 WM_COMMAND/IDOK
+        // （现代 #32770 对话框按钮常在 DirectUI 宿主里，GetDlgItem(1) 取不到时 WM_COMMAND 仍由对话框处理）。
+        // 统一带超时，防止跨进程同步消息卡死。
+        private static bool SendDefault(IntPtr dlg, IntPtr okBtn, bool useBmClick)
+        {
+            try
+            {
+                IntPtr res;
+                if (useBmClick && okBtn != IntPtr.Zero)
+                {
+                    IntPtr r = NativeMethods.SendMessageTimeoutW(okBtn, BM_CLICK, IntPtr.Zero, IntPtr.Zero,
+                        NativeMethods.SMTO_ABORTIFHUNG, 1000, out res);
+                    if (r != IntPtr.Zero) return true;
                 }
+                IntPtr r2 = NativeMethods.SendMessageTimeoutW(dlg, WM_COMMAND, (IntPtr)1, okBtn,
+                    NativeMethods.SMTO_ABORTIFHUNG, 1200, out res);
+                if (r2 != IntPtr.Zero) return true;
+                return PostMessageW(dlg, WM_COMMAND, (IntPtr)1, okBtn);
+            }
+            catch { return false; }
+        }
+
+        private static bool SameFolder(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            try
+            {
+                string ta = CleanDirPath(a.Trim().Trim('"'));
+                string tb = CleanDirPath(b.Trim().Trim('"'));
+                return string.Equals(ta, tb, StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase); }
+        }
+
+        // 异步核对导航结果（UI 线程 Timer，不 Sleep 阻塞）：确认已进目标目录后填纯文件名（选文件）或清理残留目录路径；
+        // 读不到当前目录且首次命令已送达时给两次采样窗口后按预期完成处理；确认未跳转才补发命令，最终失败回退完整路径。
+        private static void ScheduleNavVerify(IntPtr dlg, string fullDir, string typedText,
+            AutomationElement edit, IntPtr okBtn, bool initialDelivered,
+            string fillAfterNav, string fullFallback, bool submitAfter)
+        {
+            try
+            {
+                int attempt = 0, unreadTicks = 0;
+                var timer = new System.Windows.Forms.Timer { Interval = 450 };
+
+                Action finishOk = delegate
+                {
+                    if (!string.IsNullOrEmpty(fillAfterNav))
+                    {
+                        SetEditTextHard(edit, fillAfterNav);
+                        Log("navfill:" + fullDir, "nav done, wrote short name=" + fillAfterNav);
+                    }
+                    else ClearTypedNavText(edit, typedText);
+                    if (submitAfter) SendDefault(dlg, okBtn, true);
+                    timer.Dispose();
+                };
+
+                timer.Tick += delegate(object s, EventArgs e)
+                {
+                    timer.Stop();
+                    if (!IsDialogAlive(dlg)) { timer.Dispose(); return; }
+                    string cur = null;
+                    try { cur = GetFolderFresh(dlg); } catch { }
+                    if (SameFolder(cur, fullDir))
+                    {
+                        Log("navok:" + fullDir, "nav verified folder=" + cur);
+                        finishOk();
+                        return;
+                    }
+                    if (cur == null)
+                    {
+                        unreadTicks++;
+                        if (initialDelivered && unreadTicks < 2)
+                        {
+                            timer.Start();   // 再给 450ms 让对话框完成目录切换后重读
+                            return;
+                        }
+                        if (initialDelivered)
+                        {
+                            Log("navassumed:" + fullDir, "folder unreadable after 2 ticks, finish optimistically");
+                            finishOk();
+                            return;
+                        }
+                    }
+                    attempt++;
+                    if (attempt > 2)
+                    {
+                        // 多次仍未进目标目录：纯导航清掉残留目录文本；选文件回退完整路径，保证对话框仍能定位到该文件
+                        if (!string.IsNullOrEmpty(fillAfterNav) && !string.IsNullOrEmpty(fullFallback))
+                        {
+                            SetEditTextHard(edit, fullFallback);
+                            if (submitAfter) SendDefault(dlg, okBtn, true);
+                            Log("navfallback:" + fullDir, "nav failed, filled full path fallback");
+                        }
+                        else ClearTypedNavText(edit, typedText);
+                        timer.Dispose();
+                        return;
+                    }
+                    Log("navretry:" + fullDir, "nav retry #" + attempt + " cur=" + (cur ?? "?"));
+                    SetEditTextHard(edit, typedText);   // 重发默认命令前把目录文本重新写回（防中途被清空）
+                    SendDefault(dlg, okBtn, attempt == 1);
+                    if (attempt == 2)
+                    {
+                        try
+                        {
+                            NativeMethods.SetForegroundWindow(dlg);
+                            edit.SetFocus();
+                            NativeMethods.keybd_event(0x0D, 0, 0, UIntPtr.Zero);
+                            NativeMethods.keybd_event(0x0D, 0, 2, UIntPtr.Zero);
+                        }
+                        catch { }
+                    }
+                    timer.Start();
+                };
+                timer.Start();
             }
             catch { }
-            if (!ok)
+        }
+
+        private static void ClearTypedNavText(AutomationElement edit, string typedText)
+        {
+            try
             {
-                try
-                {
-                    NativeMethods.SetForegroundWindow(dlg);
-                    edit.SetFocus();
-                    NativeMethods.keybd_event(0x0D, 0, 0, UIntPtr.Zero);
-                    NativeMethods.keybd_event(0x0D, 0, 2, UIntPtr.Zero);
-                    ok = true;
-                }
-                catch { }
+                object pat;
+                string nowVal = null;
+                if (edit.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && pat != null)
+                    nowVal = ((ValuePattern)pat).Current.Value;
+                if (string.Equals(nowVal, typedText, StringComparison.Ordinal)) SetEditValue(edit, "");
             }
-            Log("nav:" + dir, "navigate " + dir + " ok=" + ok);
-            return ok;
+            catch { }
         }
 
         // 首次打开的对话框常常要激活一次才把文件项暴露给 UIA（表现为悬停文件夹没反应，
